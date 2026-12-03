@@ -92,16 +92,20 @@ fn page(title: &str, body: &str) -> Html<String> {
 
 fn shell(ws: &Ws, active: &str, nlocks: usize, nscans: usize, body: &str) -> Html<String> {
     let v = &ws.view;
-    let item = |name: &str, href: String, count: Option<usize>| format!("<a class=\"{}\" href=\"{href}\">{name}{}</a>", if name == active { "on" } else { "" },
-        count.map(|c| format!("<em>{c}</em>")).unwrap_or_default());
+    let item = |name: &str, href: String, count: Option<usize>| {
+        let ic = match name { "Overview" => "layout-dashboard", "Locks" => "lock", "Decision model" => "scale", "Scans" => "history", _ => "upload" };
+        let on = name == active;
+        format!("<a class=\"{}\" href=\"{href}\">{}{name}{}</a>", if on { "on" } else { "" }, crate::ui::icon(ic, 17, if on { "#2563eb" } else { "#606781" }),
+            count.map(|c| format!("<em>{c}</em>")).unwrap_or_default())
+    };
     let nav = [item("Overview", format!("/app/w/{v}"), None), item("Locks", format!("/app/w/{v}/locks"), Some(nlocks)),
                item("Decision model", format!("/app/w/{v}/rules"), None), item("Scans", format!("/app/w/{v}/scans"), Some(nscans)),
                item("Upload a scan", format!("/app/w/{v}/upload"), None)].concat();
     let initial = ws.name.chars().next().unwrap_or('W').to_ascii_uppercase();
     page(&ws.name, &format!(r#"<div class="app"><aside class="side"><a href="/app/w/{v}" aria-label="Rot8" style="padding:0 10px">{logo}</a>
-<div class="ws"><i>{initial}</i><div><b>{name}</b><span>Workspace</span></div></div><nav class="nav">{nav}</nav>
-<div class="help"><b>Need a hand rotating?</b>INI8 Labs engineers can work through the plan with your team.<br><a href="/#review" style="font-weight:600">Book a readiness review →</a></div></aside>
-<main class="main"><div class="inner">{body}</div></main></div>"#, logo = logo(24), name = esc(&ws.name)))
+<div class="ws"><i>{initial}</i><div><b>{name}</b><span>Workspace</span></div><span style="margin-left:auto">{chev}</span></div><nav class="nav">{nav}</nav>
+<div class="help"><img src="/assets/brands/ini8.svg" alt="INI8 Labs" style="height:15px;display:block;margin-bottom:12px"><b>Need a hand rotating?</b>INI8 Labs engineers can work through the plan with your team.<br><a href="/#review" style="font-weight:600">Book a readiness review →</a></div></aside>
+<main class="main"><div class="inner">{body}</div></main></div>"#, logo = logo(24), name = esc(&ws.name), chev = crate::ui::icon("chevron-down", 15, "#606781")))
 }
 
 const FILL: [(Prio, &str, &str); 5] = [(Prio::Now, "#d92d20", "Rotate now"), (Prio::Next, "#f79009", "Next"), (Prio::Later, "#a3abc2", "Later"), (Prio::Vendor, "#cfd4e2", "Vendor"), (Prio::Safe, "#32a071", "Safe")];
@@ -111,13 +115,32 @@ fn count(c: &Counts, p: Prio) -> usize {
 }
 
 fn trend(scores: &[(String, u32)]) -> String {
-    if scores.len() < 2 { return "<p class=\"muted\" style=\"font-size:13px;margin:0\">The trend appears after your second scan.</p>".into(); }
+    if scores.len() < 2 { return "<p class=\"muted\" style=\"font-size:13px;margin:0\">The trend appears after a second scan of the same domain, repositories and images.</p>".into(); }
     let (w, h, px, top, bot) = (300.0f32, 104.0f32, 34.0f32, 26.0f32, 22.0f32);
     let n = scores.len();
     let pts: Vec<(f32, f32)> = scores.iter().enumerate().map(|(i, (_, v))| (px + i as f32 * (w - 2.0 * px) / (n - 1) as f32, top + (1.0 - *v as f32 / 100.0) * (h - top - bot))).collect();
     let path = pts.iter().enumerate().map(|(i, (x, y))| format!("{}{x:.1} {y:.1}", if i == 0 { "M" } else { " L" })).collect::<String>();
     let dots = pts.iter().zip(scores).map(|((x, y), (d, v))| format!("<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4.5\" fill=\"#fff\" stroke=\"#2563eb\" stroke-width=\"2\"/><text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11.5\" font-weight=\"600\" fill=\"#0a1033\">{v}</text><text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" fill=\"#606781\">{}</text>", y - 10.0, h - 4.0, esc(d))).collect::<String>();
     format!("<svg role=\"img\" aria-label=\"Readiness by scan\" viewBox=\"0 0 {w} {h}\" width=\"100%\" style=\"max-width:{w}px;font-family:Inter,sans-serif\"><line x1=\"{px}\" x2=\"{}\" y1=\"{}\" y2=\"{}\" stroke=\"#e6e8f0\"/><path d=\"{path}\" fill=\"none\" stroke=\"#2563eb\" stroke-width=\"2\"/>{dots}</svg>", w - px, h - bot, h - bot)
+}
+
+/// Where a lock was found, as small icon + label pairs.
+fn places_inline(places: &[Place]) -> String {
+    let mut kinds: Vec<&str> = vec![];
+    for p in places { if !kinds.contains(&p.kind.as_str()) { kinds.push(&p.kind); } }
+    kinds.iter().map(|k| format!("<span style=\"display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--body)\">{}{}</span>",
+        crate::ui::icon(crate::ui::place_icon(k), 14, "#606781"), if *k == "Outside" { "Outside" } else { k })).collect()
+}
+
+/// The canvas's deadline strip: today, 2030 (deprecated), 2035 (disallowed).
+fn deadlines(safe: usize, total: usize) -> String {
+    format!(r#"<section class="c" style="margin-top:20px"><div class="row"><h2>Deadlines</h2><span class="muted" style="font-size:13px">{safe} of {total} locks already safe</span></div>
+<div style="position:relative;height:70px;margin-top:18px"><div style="position:absolute;left:0;right:0;top:5px;height:2px;background:var(--line)"></div>
+<div style="position:absolute;left:0;width:33%;top:5px;height:2px;background:linear-gradient(90deg,#0a1033,#d92d20)"></div>
+<div style="position:absolute;left:0;top:0"><div style="width:12px;height:12px;border-radius:50%;background:#fff;border:3px solid #0a1033;box-sizing:border-box"></div><div style="font-size:13px;font-weight:600;color:var(--ink);margin-top:10px">Today</div></div>
+<div style="position:absolute;left:33%;top:0;transform:translateX(-50%);text-align:center"><div style="width:12px;height:12px;border-radius:50%;background:#fff;border:3px solid #d92d20;box-sizing:border-box;margin:0 auto"></div><div style="font-size:13px;font-weight:600;color:#b42318;margin-top:10px">2030</div><div class="muted" style="font-size:12px;white-space:nowrap">RSA and ECC deprecated</div></div>
+<div style="position:absolute;left:88%;top:0;transform:translateX(-50%);text-align:center"><div style="width:12px;height:12px;border-radius:50%;background:#fff;border:3px solid #475069;box-sizing:border-box;margin:0 auto"></div><div style="font-size:13px;font-weight:600;color:var(--body);margin-top:10px">2035</div><div class="muted" style="font-size:12px">Disallowed</div></div></div>
+<div class="muted" style="font-size:12px;margin-top:8px">Dates from NIST IR 8547 (draft).</div></section>"#)
 }
 
 fn short_date(at: &str) -> String {
@@ -217,21 +240,29 @@ pub async fn overview(State(db): State<Db>, State(live): State<crate::live::Live
     let bar = FILL.iter().filter(|(p, _, _)| count(c, *p) > 0).map(|(p, col, _)| format!("<div style=\"flex:{} 1 0;background:{col}\" title=\"{}\"></div>", count(c, *p), p.label())).collect::<String>();
     let leg = FILL.iter().map(|(p, col, name)| format!("<div><span><i style=\"background:{col}\"></i>{name}</span><b>{}</b></div>", count(c, *p))).collect::<String>();
     let quick = r.locks.iter().filter(|l| l.priority == Prio::Now && (l.fix == "Quick win" || l.fix == "Config change")).count();
-    let same_day = s.iter().take(6).all(|x| short_date(&x.1) == short_date(&s[0].1));
-    let mut scores: Vec<(String, u32)> = s.iter().take(6).map(|x| (if same_day { x.1.split(", ").nth(1).unwrap_or("").replace(" UTC", "") } else { short_date(&x.1) }, x.3)).collect();
+    // compare only scans that looked at the same things (same domain, repositories and images)
+    let scope = |rep: &Report| { let mut t: Vec<String> = rep.engines.iter().map(|e| e.target.clone()).collect(); t.sort(); t.dedup(); t };
+    let mine = scope(r);
+    let same: Vec<&(i64, String, String, u32, Report)> = s.iter().filter(|x| scope(&x.4) == mine).collect();
+    let same_day = same.iter().take(6).all(|x| short_date(&x.1) == short_date(&same[0].1));
+    let mut scores: Vec<(String, u32)> = same.iter().take(6).map(|x| (if same_day { x.1.split(", ").nth(1).unwrap_or("").replace(" UTC", "") } else { short_date(&x.1) }, x.3)).collect();
     scores.reverse();
-    let delta = if s.len() > 1 { r.score as i64 - s.last().unwrap().3 as i64 } else { 0 };
+    let delta = if same.len() > 1 { r.score as i64 - same.last().unwrap().3 as i64 } else { 0 };
     let tops = r.locks.iter().enumerate().filter(|(_, l)| l.priority == Prio::Now).take(5).map(|(i, l)| format!(
-        "<div class=\"top\"><div class=\"rk\">{}</div><div><a href=\"/app/w/{v}/lock/{i}\" style=\"font-size:14.5px;font-weight:600;color:var(--ink)\">{}</a><div class=\"mono muted\" style=\"margin-top:5px;font-size:12px\">{} · {}</div></div><div style=\"font-size:13.5px;line-height:1.45;color:var(--body)\">{}</div><div>{}</div></div>",
-        l.rank, esc(&l.title), esc(&l.algorithm), esc(&l.places.first().map(|p| p.kind.clone()).unwrap_or_default()), esc(&l.action), fix_tag(&l.fix), v = ws.view)).collect::<String>();
-    let sources = r.engines.iter().map(|e| format!("{} {} ", e.items, if e.what == "Outside" { "endpoints" } else { "files" })).collect::<Vec<_>>().join(" · ");
-    let body = format!(r#"{banner}<div class="ph"><div><h1>Overview</h1><div class="meta">Last scan <a href="/app/w/{v}/scan/{sid}">{at} · {target}</a></div></div><div style="display:flex;gap:10px"><a class="btn" href="/app/w/{v}/cbom">Download CBOM</a><a class="btn dark" href="/app/w/{v}/upload">New scan</a></div></div>
+        "<div class=\"top\"><div class=\"rk\">{}</div><div><a href=\"/app/w/{v}/lock/{i}\" style=\"font-size:14.5px;font-weight:600;color:var(--ink)\">{}</a><div style=\"display:flex;align-items:center;gap:10px;margin-top:5px;flex-wrap:wrap\"><span class=\"mono muted\" style=\"font-size:12px\">{}</span>{}</div></div><div style=\"font-size:13.5px;line-height:1.45;color:var(--body)\">{}</div><div>{}</div></div>",
+        l.rank, esc(&l.title), esc(&l.algorithm), places_inline(&l.places), esc(&l.action), fix_tag(&l.fix), v = ws.view)).collect::<String>();
+    let n_ep = r.endpoints.len();
+    let n_repo = r.engines.iter().filter(|e| e.name.starts_with("rot8 file scan")).count();
+    let n_img = r.engines.iter().filter(|e| e.name.starts_with("rot8 image")).count();
+    let src = |ic: &str, n: usize, w: &str| if n == 0 { String::new() } else { format!("<span style=\"display:inline-flex;align-items:center;gap:6px\">{}{n} {w}</span>", crate::ui::icon(ic, 15, "#606781")) };
+    let sources = format!("<div style=\"display:flex;gap:22px;flex-wrap:wrap\">{}{}{}</div>", src("globe", n_ep, "endpoints"), src("folder-git-2", n_repo, "repositories"), src("container", n_img, "images"));
+    let body = format!(r#"{banner}<div class="ph"><div><h1>Overview</h1><div class="meta">Last scan <a href="/app/w/{v}/scan/{sid}">{at} · {target}</a></div></div><div style="display:flex;gap:10px"><a class="btn" href="/app/w/{v}/cbom">{dl}Download CBOM</a><a class="btn dark" href="/app/w/{v}/upload">{rf}New scan</a></div></div>
 <p class="leadx"><b>{nowline}</b> {quickline}</p>
 <div class="grid2"><div class="c"><div class="row"><h2>Readiness</h2>{delta}</div><div style="display:flex;align-items:center;gap:28px;margin-top:18px;flex-wrap:wrap">{ring}<div style="flex:1 1 160px;min-width:0">{trend}</div></div></div>
 <div class="c"><div class="row"><h2>{total} locks</h2><span class="muted" style="font-size:13px">{findings} findings, merged</span></div><div class="bar">{bar}</div><div class="leg">{leg}</div>
 <div class="muted" style="font-size:13px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line2)">{sources}</div></div></div>
-{rotate}{scanned}"#,
-        banner = banner, sid = sid, scanned = crate::report::scanned_table(r), at = esc(at), target = esc(target), v = ws.view, total = total,
+{rotate}{scanned}{deadlines}"#,
+        deadlines = deadlines(c.safe, total), banner = banner, sid = sid, scanned = crate::report::scanned_table_with(r, true), dl = crate::ui::icon("download", 16, "currentColor"), rf = crate::ui::icon("refresh-cw", 16, "currentColor"), at = esc(at), target = esc(target), v = ws.view, total = total,
         rotate = if c.now > 0 {
             format!("<div class=\"c\" style=\"margin-top:20px\"><div class=\"row\"><h2>Rotate now</h2><a href=\"/app/w/{v}/locks?p=now\" style=\"font-size:13.5px;font-weight:600\">See all {n} →</a></div><div style=\"font-size:13.5px;color:var(--body);margin:4px 0 14px\">Ranked by exposure first, then by the size of the fix.</div>{tops}</div>", v = ws.view, n = c.now)
         } else {
@@ -241,7 +272,7 @@ pub async fn overview(State(db): State<Db>, State(live): State<crate::live::Live
         },
         nowline = match c.now { 0 => "Nothing needs rotating now.".to_string(), 1 => "1 lock needs rotating now.".to_string(), n => format!("{n} locks need rotating now.") }, findings = r.findings, ring = ring(r.score), trend = trend(&scores),
         quickline = if quick > 0 { format!("{quick} of them are config changes your team could make this week.") } else { String::new() },
-        delta = if delta != 0 { format!("<span class=\"pill {}\">{}{} since first scan</span>", if delta > 0 { "safe" } else { "now" }, if delta > 0 { "+" } else { "" }, delta) } else { String::new() });
+        delta = if delta != 0 { format!("<span class=\"pill {}\">{}{}{} since the first scan of this scope</span>", if delta > 0 { "safe" } else { "now" }, crate::ui::icon(if delta > 0 { "arrow-up-right" } else { "triangle-alert" }, 13, "currentColor"), if delta > 0 { "+" } else { "" }, delta) } else { String::new() });
     shell(&ws, "Overview", r.locks.len(), s.len(), &body).into_response()
 }
 
@@ -263,7 +294,7 @@ pub async fn locks(State(db): State<Db>, Path(view): Path<String>, Query(q): Que
     let rows = r.locks.iter().enumerate().filter(|(_, l)| filt(l)).map(|(i, l)| format!(
         "<tr><td>{}</td><td class=\"name\"><b><a href=\"/app/w/{v}/lock/{i}\" style=\"color:var(--ink)\">{}</a></b><span>{}</span></td><td><span class=\"mono\">{}</span></td><td class=\"places\">{}</td><td>{}</td></tr>",
         pill(l.priority, if l.rank > 0 { Some(format!("Rotate now · #{}", l.rank)) } else { None }.as_deref()), esc(&l.title), esc(&l.what), esc(&l.algorithm),
-        l.places.iter().take(3).map(|p| format!("<div><span class=\"k\">{}</span> <span class=\"mono\">{}</span></div>", esc(&p.kind), esc(&p.path))).collect::<String>(),
+        l.places.iter().take(3).map(|p| format!("<div title=\"{}\">{}<span class=\"mono\">{}</span></div>", esc(&p.kind), crate::ui::icon(crate::ui::place_icon(&p.kind), 14, "#606781"), esc(&p.path))).collect::<String>(),
         fix_tag(&l.fix), v = ws.view)).collect::<String>();
     let body = format!(r#"<div class="ph"><div><h1>Locks</h1><div class="meta">{n} locks from the scan on {at}</div></div><a class="btn" href="/app/w/{v}/cbom">Download CBOM</a></div>
 <div class="chips">{chips}</div><section class="card" style="margin-top:18px"><div class="scroll"><table><thead><tr><th>Priority</th><th>Lock</th><th>Algorithm</th><th>Found in</th><th>Fix</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#,
@@ -289,10 +320,12 @@ pub async fn scan_lock(State(db): State<Db>, Path((view, sid, idx)): Path<(Strin
 }
 
 fn lock_page(ws: &Ws, l: &Lock, back: &str, back_label: &str, nlocks: usize, nscans: usize) -> Response {
-    let hits = l.hits.iter().map(|h| format!("<div class=\"top\" style=\"grid-template-columns:56px minmax(0,1fr) auto\"><span class=\"mono\" style=\"color:#1d4ed8;font-weight:600\">{}</span><div><b style=\"font-size:14px;color:var(--ink)\">{}</b><div style=\"font-size:13px;color:var(--body);margin-top:3px\">{}</div></div><span class=\"muted\" style=\"font-size:12.5px\">{}</span></div>",
-        esc(&h.rule), esc(&h.title), esc(&h.detail), esc(&h.effect))).collect::<String>();
-    let places = l.places.iter().map(|p| format!("<div style=\"padding:12px 0;border-top:1px solid var(--line2)\"><b style=\"font-size:13.5px;color:var(--ink)\">{}</b><div class=\"mono\" style=\"margin-top:4px;font-size:12px;word-break:break-all\">{}</div><div class=\"muted\" style=\"font-size:12px;margin-top:3px\">{}</div></div>",
-        esc(&p.kind), esc(&p.path), esc(&p.how))).collect::<String>();
+    let rule_icon = |r: &str| match r { "R1" | "R2" => "globe", "M1" => "hourglass", "F2" => "zap", "R4" => "shield-check", "R5" => "code", "R6" | "R7" | "S1" => "key-round",
+        "R8" => "building-2", "R9" => "shield-check", "R10" => "arrow-up-right", "R11" => "container", _ => "info" };
+    let hits = l.hits.iter().map(|h| format!("<div class=\"top\" style=\"grid-template-columns:36px 44px minmax(0,1fr) auto\"><span style=\"width:36px;height:36px;border-radius:10px;background:var(--ground);border:1px solid var(--line);display:flex;align-items:center;justify-content:center\">{}</span><span class=\"mono\" style=\"color:#1d4ed8;font-weight:600\">{}</span><div><b style=\"font-size:14px;color:var(--ink)\">{}</b><div style=\"font-size:13px;color:var(--body);margin-top:3px\">{}</div></div><span class=\"muted\" style=\"font-size:12.5px\">{}</span></div>",
+        crate::ui::icon(rule_icon(&h.rule), 17, "#0a1033"), esc(&h.rule), esc(&h.title), esc(&h.detail), esc(&h.effect))).collect::<String>();
+    let places = l.places.iter().map(|p| format!("<div style=\"padding:12px 0;border-top:1px solid var(--line2)\"><b style=\"font-size:13.5px;color:var(--ink);display:flex;align-items:center;gap:7px\">{}{}</b><div class=\"mono\" style=\"margin-top:4px;font-size:12px;word-break:break-all\">{}</div><div class=\"muted\" style=\"font-size:12px;margin-top:3px\">{}</div></div>",
+        crate::ui::icon(crate::ui::place_icon(&p.kind), 16, "#0a1033"), esc(&p.kind), esc(&p.path), esc(&p.how))).collect::<String>();
     let body = format!(r#"<div class="meta" style="margin:0 0 10px"><a href="{back}">{back_label}</a> ›</div><div class="ph"><div><h1>{title}</h1><div class="meta">{what} · {pill} {fix}</div></div></div>
 <p class="leadx">{action}</p>
 <div style="display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap;margin-top:26px"><div style="flex:999 1 520px;min-width:0">
@@ -366,14 +399,14 @@ pub async fn scan_page(State(db): State<Db>, Path((view, sid)): Path<(String, i6
     let rows = r.locks.iter().enumerate().map(|(i, l)| format!(
         "<tr><td>{}</td><td class=\"name\"><b><a href=\"/app/w/{v}/scan/{sid}/lock/{i}\" style=\"color:var(--ink)\">{}</a></b><span>{}</span></td><td><span class=\"mono\">{}</span></td><td class=\"places\">{}</td><td>{}</td></tr>",
         pill(l.priority, if l.rank > 0 { Some(format!("Rotate now · #{}", l.rank)) } else { None }.as_deref()), esc(&l.title), esc(&l.what), esc(&l.algorithm),
-        l.places.iter().take(2).map(|p| format!("<div><span class=\"k\">{}</span> <span class=\"mono\">{}</span></div>", esc(&p.kind), esc(&p.path))).collect::<String>(),
+        l.places.iter().take(2).map(|p| format!("<div title=\"{}\">{}<span class=\"mono\">{}</span></div>", esc(&p.kind), crate::ui::icon(crate::ui::place_icon(&p.kind), 14, "#606781"), esc(&p.path))).collect::<String>(),
         fix_tag(&l.fix))).collect::<String>();
     let body = format!(r#"<div class="meta" style="margin:0 0 10px"><a href="/app/w/{v}/scans">Scans</a> ›</div>
 <div class="ph"><div><h1>{t}</h1><div class="meta">Scanned {at} · {mode}</div></div><div style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn" href="/app/w/{v}/scan/{sid}/cbom">Download CBOM</a><a class="btn dark" href="/app/w/{v}/scan/{sid}/report" target="_blank" rel="noopener">Full report</a></div></div>
 <section class="card sum">{ring}<div style="flex:1 1 320px;min-width:0"><div class="verdict">{verdict}</div><p class="lead">{locks} locks from {findings} findings.</p></div><div class="stats">{stats}</div></section>
 {scanned}
 <section class="card"><div class="head"><h2>Locks</h2><p>Open any lock for the rules that fired and where it was found.</p></div><div class="scroll"><table><thead><tr><th>Priority</th><th>Lock</th><th>Algorithm</th><th>Found in</th><th>Fix</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#,
-        t = esc(target), at = esc(at), mode = esc(&r.mode), ring = ring(r.score), locks = r.locks.len(), findings = r.findings, scanned = crate::report::scanned_table(r),
+        t = esc(target), at = esc(at), mode = esc(&r.mode), ring = ring(r.score), locks = r.locks.len(), findings = r.findings, scanned = crate::report::scanned_table_with(r, true),
         verdict = if c.now > 0 { format!("{} to rotate now", if c.now == 1 { "1 lock".to_string() } else { format!("{} locks", c.now) }) } else { "Nothing to rotate now".into() });
     shell(&ws, "Scans", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
 }

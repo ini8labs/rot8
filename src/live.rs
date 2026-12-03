@@ -128,12 +128,14 @@ const LIVE_CSS: &str = r#"
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
 .chip{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 11px;border-radius:999px;background:var(--ground);border:1px solid var(--line);font-size:12.5px;color:var(--text);animation:in .35s ease}
 .chip i{width:8px;height:8px;border-radius:50%;display:block}
-.rows .r{display:grid;grid-template-columns:22px minmax(0,1.2fr) minmax(0,2fr) auto;gap:14px;align-items:center;padding:13px 0;border-top:1px solid var(--line2);animation:in .35s ease}
+.rows .r{display:grid;grid-template-columns:22px minmax(0,1.3fr) minmax(0,1.9fr) auto;gap:14px;align-items:center;padding:13px 0;border-top:1px solid var(--line2);animation:in .35s ease}
 .rows .r:first-child{border-top:0}
 .ic{width:18px;height:18px;border-radius:50%;border:2px solid #d5d9e4}.ic.run{border-color:#dbe6ff;border-top-color:#2563eb;animation:r .9s linear infinite}
 .ic.ok{border:0;background:#079455;position:relative}.ic.ok:after{content:"";position:absolute;left:6px;top:3px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
 .ic.bad{border:0;background:#d92d20}.ic.warn{border:0;background:#f79009}
-.r .t{font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--ink);font-weight:600;overflow-wrap:anywhere}.r .t small{display:block;font-family:Inter,sans-serif;font-weight:400;font-size:12px;color:var(--muted);margin-top:2px}
+.r .t{display:flex;gap:12px;align-items:center;min-width:0}.r .t .nm{font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--ink);font-weight:600;overflow-wrap:anywhere;min-width:0}
+.r .lg{display:flex;gap:6px;flex:none}.r .lgb{width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:#fff;display:flex;align-items:center;justify-content:center}
+.chip img{margin-left:2px}.r .t small{display:block;font-family:Inter,sans-serif;font-weight:400;font-size:12px;color:var(--muted);margin-top:2px}
 .r .d{font-size:13px;color:var(--body);line-height:1.45}.r .d b{color:var(--ink);font-weight:600}
 .q{color:var(--muted);font-size:13px}
 .doneb{display:none;margin-top:20px;background:var(--night);border-radius:22px;padding:30px 32px;color:#b9c3e0}
@@ -187,7 +189,14 @@ function epDraw(){{const n=ep.ok+ep.bad+ep.na;$('ep-big').innerHTML=ep.ok+' of '
   $('ep-bar').innerHTML=[['ok','#32a071'],['bad','#d92d20'],['na','#cfd4e2']].filter(([k])=>ep[k]).map(([k,c])=>'<div style="flex:'+ep[k]+' 1 0;background:'+c+'"></div>').join('');
   $('ep-note').textContent=(ep.bad?ep.bad+' classical only · ':'')+(ep.na?ep.na+' no answer':'');}}
 // repos and images
-const row=(id,cls,title,sub,detail,pill)=>'<div class="r" id="'+id+'"><div class="ic '+cls+'"></div><div class="t">'+title+(sub?'<small>'+sub+'</small>':'')+'</div><div class="d">'+detail+'</div><div class="p">'+(pill||'')+'</div></div>';
+const B=(n,s)=>n?'<img src="/assets/brands/'+n+'.svg" width="'+s+'" height="'+s+'" alt="" style="display:block;width:'+s+'px;height:'+s+'px;object-fit:contain">':'';
+const imgLogo=n=>{{const b=n.split('/').pop().split(/[:@]/)[0].toLowerCase();const m=[['nginx','nginx'],['node','nodedotjs'],['python','python'],['redis','redis'],['postgres','postgresql'],['mongo','mongodb'],['alpine','alpinelinux'],['debian','debian'],['ubuntu','ubuntu'],['rust','rust']].find(([k])=>b.startsWith(k));return m?m[1]:'docker';}};
+const osLogo=o=>{{o=(o||'').toLowerCase();return o.includes('alpine')?'alpinelinux':o.includes('debian')?'debian':o.includes('ubuntu')?'ubuntu':'';}};
+const PROV={{Cloudflare:'cloudflare',Vercel:'vercel',Netlify:'netlify',Fastly:'fastly',Akamai:'akamai',Heroku:'heroku','GitHub Pages':'github'}};
+const logos=(arr)=>'<div class="lg">'+arr.filter(Boolean).map(n=>'<span class="lgb">'+B(n,20)+'</span>').join('')+'</div>';
+const row=(id,cls,title,sub,detail,pill,lg)=>'<div class="r" id="'+id+'"><div class="ic '+cls+'"></div><div class="t">'+(lg||'')+'<div class="nm">'+title+(sub?'<small>'+sub+'</small>':'')+'</div></div><div class="d">'+detail+'</div><div class="p">'+(pill||'')+'</div></div>';
+const repoLg=r=>logos([(r||'').includes('github.com')?'github':'git']);
+const imgLg=(n,os)=>logos([imgLogo(n),osLogo(os)]);
 const rid=s=>'x'+btoa(unescape(encodeURIComponent(s))).replace(/[^a-z0-9]/gi,'');
 function put(box,id,html){{const old=$(id);if(old)old.outerHTML=html;else $(box).insertAdjacentHTML('beforeend',html);}}
 let nrep=0,nrepDone=0,nimg=0,nimgDone=0,canDo=0,cannot=0;
@@ -196,23 +205,23 @@ es.onmessage=m=>{{const e=JSON.parse(m.data);at=e.at||at;
  if(e.t==='plan'){{order=['discovery','endpoints'].filter(k=>e.domain).concat((e.repos||[]).length?['repos']:[]).concat((e.images||[]).length?['images']:[]).concat(['rank']);drawTrack();
    nrep=(e.repos||[]).length;nimg=(e.images||[]).length;
    if(e.domain)$('sec-ep').style.display='block';
-   if(nrep){{$('sec-repo').style.display='block';(e.repos||[]).forEach(r=>put('repos',rid(r),row(rid(r),'',esc(r),'','<span class="q">Queued</span>','')));}}
-   if(nimg){{$('sec-img').style.display='block';(e.images||[]).forEach(r=>put('imgs',rid(r),row(rid(r),'',esc(r),'','<span class="q">Queued</span>','')));}}}}
+   if(nrep){{$('sec-repo').style.display='block';(e.repos||[]).forEach(r=>put('repos',rid(r),row(rid(r),'',esc(r),'','<span class="q">Queued</span>','',repoLg(''))));}}
+   if(nimg){{$('sec-img').style.display='block';(e.images||[]).forEach(r=>put('imgs',rid(r),row(rid(r),'',esc(r),'','<span class="q">Queued</span>','',imgLg(r,''))));}}}}
  else if(e.t==='now'){{$('now-t').textContent=e.text||'';$('now-s').textContent=e.sub||'';}}
  else if(e.t==='stage'){{stage(e.id,e.status,e);if(e.label)log(esc(e.label));}}
  else if(e.t==='hosts'){{$('sec-ep').style.display='block';$('ep-note').textContent=e.count+' hosts found from '+e.candidates+' candidate names';const el=$('sub-discovery');log('Found '+e.count+' public hostnames');}}
  else if(e.t==='endpoint'){{const ok=!e.error;const k=!ok?'na':e.pq?'ok':'bad';ep[k]++;epDraw();
    const c=k==='ok'?'#32a071':k==='bad'?'#d92d20':'#cfd4e2';
-   $('ep-chips').insertAdjacentHTML('beforeend','<span class="chip" title="'+esc((e.protocol||'')+' '+(e.kx||e.error||'')+' · '+(e.provider||'own server'))+'"><i style="background:'+c+'"></i>'+esc(e.host)+'</span>');
+   $('ep-chips').insertAdjacentHTML('beforeend','<span class="chip" title="'+esc((e.protocol||'')+' '+(e.kx||e.error||'')+' · '+(e.provider||'own server'))+'"><i style="background:'+c+'"></i>'+esc(e.host)+(PROV[e.provider]?B(PROV[e.provider],13):'')+'</span>');
    if(st.endpoints==='run')setSub('endpoints',(ep.ok+ep.bad+ep.na)+' checked');}}
  else if(e.t==='repo'){{const id=rid(e.target);
-   if(e.status==='start'){{put('repos',id,row(id,'run',esc(e.target),'','<span class="q">Scanning files and code…</span>',''));if(st.repos==='run')setSub('repos',nrepDone+' of '+nrep);}}
+   if(e.status==='start'){{put('repos',id,row(id,'run',esc(e.target),'','<span class="q">Scanning files and code…</span>','',repoLg('')));if(st.repos==='run')setSub('repos',nrepDone+' of '+nrep);}}
    else{{nrepDone++;const f=e.findings||0;
      put('repos',id,row(id,f?'warn':'ok',esc(e.target),(e.files||0)+' files · '+(e.assets||0)+' crypto assets'+(e.left_out?' · '+e.left_out+' public CAs left out':''),
-       f?'<b>'+f+' finding'+(f>1?'s':'')+'</b>':'Nothing to rotate',f?'<span class="pill next">Review</span>':'<span class="pill safe">✓ Clean</span>'));
+       (f?'<b>'+f+' finding'+(f>1?'s':'')+'</b>':'Nothing to rotate')+(e.remote?'<br><span class="q">'+esc(e.remote)+'</span>':''),f?'<span class="pill next">Review</span>':'<span class="pill safe">✓ Clean</span>',repoLg(e.remote)));
      if(st.repos==='run')setSub('repos',nrepDone+' of '+nrep);$('repo-note').textContent=nrepDone+' of '+nrep+' scanned';log('Scanned '+esc(e.target)+': '+f+' findings');}}}}
  else if(e.t==='image'){{const id=rid(e.target);
-   if(e.status==='start'){{put('imgs',id,row(id,'run',esc(e.target),'','<span class="q">Reading from the registry…</span>',''));if(st.images==='run')setSub('images',nimgDone+' of '+nimg);}}
+   if(e.status==='start'){{put('imgs',id,row(id,'run',esc(e.target),'','<span class="q">Reading from the registry…</span>','',imgLg(e.target,'')));if(st.images==='run')setSub('images',nimgDone+' of '+nimg);}}
    else{{nimgDone++;let cls,pill;
      if(e.error){{cls='bad';pill='<span class="pill now">Could not read</span>';}}
      else if(e.capable===true){{cls='ok';canDo++;pill='<span class="pill safe">✓ Post-quantum capable</span>';}}
@@ -220,7 +229,7 @@ es.onmessage=m=>{{const e=JSON.parse(m.data);at=e.at||at;
      else{{cls='warn';pill='<span class="pill later">Check runtime</span>';}}
      const sub=[e.os,e.mb?e.mb+' MB read':'',e.assets?e.assets+' crypto assets':'',e.left_out?e.left_out+' public CAs left out':''].filter(Boolean).join(' · ');
      const detail=e.error?'<b>Not read:</b> '+esc(e.error):(e.lib?'<b>'+esc(e.lib)+'</b><br>':'')+esc(e.summary||'')+(e.theia&&e.theia!=='ok'?'<br><span class="q">cbomkit-theia: '+esc(e.theia)+'</span>':'');
-     put('imgs',id,row(id,cls,esc(e.target),esc(sub),detail,pill));
+     put('imgs',id,row(id,cls,esc(e.target),esc(sub),detail,pill,imgLg(e.target,e.os)));
      if(st.images==='run')setSub('images',nimgDone+' of '+nimg);
      $('img-note').textContent=nimgDone+' of '+nimg+' read'+(cannot?' · '+cannot+' cannot do post-quantum':'')+(canDo?' · '+canDo+' capable':'');log('Read '+esc(e.target)+(e.lib?': '+esc(e.lib):''));}}}}
  else if(e.t==='engine'){{if(e.status!=='ok')log('<span style="color:#fdb022">'+esc(e.name)+' · '+esc(e.target)+': '+esc(e.status)+'</span>');}}

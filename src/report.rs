@@ -15,15 +15,17 @@ pub fn logo(h: u32) -> String {
 
 pub fn pill(p: Prio, text: Option<&str>) -> String {
     let (cls, icon) = match p {
-        Prio::Now => ("now", "↻"), Prio::Next => ("next", "◷"), Prio::Later => ("later", "⧗"), Prio::Vendor => ("later", "▣"), Prio::Safe => ("safe", "✓"),
+        Prio::Now => ("now", "rotate-cw"), Prio::Next => ("next", "clock"), Prio::Later => ("later", "hourglass"), Prio::Vendor => ("later", "building-2"), Prio::Safe => ("safe", "shield-check"),
     };
-    format!("<span class=\"pill {cls}\"><span aria-hidden=\"true\">{icon}</span>{}</span>", esc(text.unwrap_or(p.label())))
+    format!("<span class=\"pill {cls}\">{}{}</span>", crate::ui::icon(icon, 13, "currentColor"), esc(text.unwrap_or(p.label())))
 }
 
 pub fn fix_tag(f: &str) -> String {
     if f == "—" { return "<span class=\"muted\">—</span>".into(); }
     let cls = if f == "Quick win" { "fix quick" } else { "fix" };
-    format!("<span class=\"{cls}\">{}</span>", esc(f))
+    let icon = match f { "Quick win" => "zap", "Project" => "route", "Upgrade" => "arrow-up-right", "Retire" => "x", "Code change" => "code",
+                         "Planned" => "calendar", "Ask vendor" => "mail", "Config change" => "file-code-2", _ => "" };
+    format!("<span class=\"{cls}\">{}{}</span>", crate::ui::icon(icon, 13, "currentColor"), esc(f))
 }
 
 pub fn ring(v: u32) -> String {
@@ -62,9 +64,11 @@ th{text-align:left;font-size:12px;font-weight:600;letter-spacing:.04em;text-tran
 td{padding:14px 16px;border-bottom:1px solid var(--line2);vertical-align:top;font-size:13.5px;color:var(--body)}
 td.name b{display:block;font-size:14px;color:var(--ink)}td.name span{display:block;font-size:12.5px;color:var(--muted);margin-top:3px}
 .mono{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-size:12.5px;color:var(--text)}.mono.ok{color:#067647}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px 3px 7px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
 .pill.now{background:#fef3f2;color:#b42318}.pill.next{background:#fffaeb;color:#b54708}.pill.later{background:#f2f4f7;color:#475069}.pill.safe{background:#ecfdf3;color:#067647}
-.fix{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#f2f4f7;color:#475069;white-space:nowrap}.fix.quick{background:#eef4ff;color:#1d4ed8}
+.fix{display:inline-flex;align-items:center;gap:5px;padding:3px 9px 3px 7px;border-radius:999px;font-size:12px;font-weight:600;background:#f2f4f7;color:#475069;white-space:nowrap}
+.tgt{display:flex;gap:12px;align-items:flex-start}.lg{display:flex;gap:6px;align-items:center;flex:none;padding-top:1px}.lgbox{width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:#fff;display:flex;align-items:center;justify-content:center;flex:none}
+.places div{display:flex;align-items:center;gap:6px}.fix.quick{background:#eef4ff;color:#1d4ed8}
 .muted{color:var(--muted)}.places div{white-space:nowrap}.places .k{font-weight:600;color:var(--text)}
 details summary{cursor:pointer;color:var(--blue);font-weight:600;font-size:13px;list-style:none;margin-top:6px}
 .hit{display:flex;gap:10px;margin-top:8px;font-size:13px;line-height:1.45}.hit .r{font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;color:#1d4ed8;flex:none;width:34px}
@@ -77,7 +81,10 @@ details summary{cursor:pointer;color:var(--blue);font-weight:600;font-size:13px;
 "#;
 
 /// One row per target (domain, repository, image): what ran on it, what it concluded, and its locks.
-pub fn scanned_table(r: &Report) -> String {
+pub fn scanned_table(r: &Report) -> String { scanned_table_with(r, false) }
+
+/// `logos`: official marks served by the dashboard (/assets/brands); off for the standalone report file.
+pub fn scanned_table_with(r: &Report, logos: bool) -> String {
     let mut order: Vec<String> = vec![];
     for e in &r.engines { if !order.contains(&e.target) { order.push(e.target.clone()); } }
     let mut rows = String::new();
@@ -92,17 +99,27 @@ pub fn scanned_table(r: &Report) -> String {
         })).count();
         let what = runs.iter().map(|e| {
             let unit = if e.what == "Outside" { "endpoints" } else if e.name == "cbomkit-theia" { "crypto assets" } else if e.name.starts_with("rot8 image") { "TLS packages" } else { "files" };
-            let state = if e.status == "ok" { String::new() } else { format!(" <span class=\"pill now\">{}</span>", esc(&e.status)) };
+            let state = if e.status == "ok" { String::new() } else { format!("<div style=\"color:#b42318;font-size:12.5px;line-height:1.4;margin-top:3px\">{}{}</div>", "Not read: ", esc(e.status.trim_start_matches("found nothing: ").trim_start_matches("failed: "))) };
             format!("<div style=\"margin-bottom:4px\"><b style=\"color:var(--ink)\">{}</b> · {} {unit}{}{state}</div>", esc(&e.name), e.items,
                 if e.left_out > 0 { format!(" · {} public root CAs left out", e.left_out) } else { String::new() })
         }).collect::<String>();
         let detail = runs.iter().filter(|e| !e.detail.is_empty()).map(|e| format!("<div>{}</div>", esc(&e.detail))).collect::<String>();
         let label = match kind { "Outside" => "Domain", "Image" => "Image", _ => "Repository" };
+        let remote = runs.iter().find(|e| e.detail.starts_with("Hosted at ")).map(|e| e.detail.clone()).unwrap_or_default();
+        let os = runs.iter().find(|e| e.name.starts_with("rot8 image")).map(|e| e.detail.clone()).unwrap_or_default();
+        let mark = match (kind, logos) {
+            ("Outside", _) => format!("<span class=\"lgbox\">{}</span>", crate::ui::icon("globe", 18, "#2563eb")),
+            ("Image", true) => { let (l, a) = crate::ui::image_logo(&t); format!("<span class=\"lgbox\">{}</span>{}", crate::ui::brand(l, 20, a),
+                crate::ui::os_logo(&os).map(|(o, oa)| format!("<span class=\"lgbox\" title=\"{oa}\">{}</span>", crate::ui::brand(o, 18, oa))).unwrap_or_default()) }
+            ("Image", false) => format!("<span class=\"lgbox\">{}</span>", crate::ui::icon("container", 18, "#2496ED")),
+            (_, true) => { let (l, a) = crate::ui::repo_logo(&remote); format!("<span class=\"lgbox\">{}</span>", crate::ui::brand(l, 18, a)) }
+            _ => format!("<span class=\"lgbox\">{}</span>", crate::ui::icon("folder-git-2", 18, "#475069")),
+        };
         let lockcell = if locks == 0 { "<span class=\"muted\">none</span>".to_string() } else { format!("<b style=\"color:var(--ink)\">{locks}</b>") };
-        write!(rows, "<tr><td class=\"name\"><b class=\"mono\" style=\"font-size:13px\">{}</b><span>{label}</span></td><td style=\"font-size:13px\">{what}</td><td style=\"font-size:13px;max-width:380px\">{detail}</td><td>{lockcell}</td></tr>", esc(&t)).ok();
+        write!(rows, "<tr><td><div class=\"tgt\"><div class=\"lg\">{mark}</div><div style=\"min-width:0\"><b class=\"mono\" style=\"display:block;font-size:13px;color:var(--ink);overflow-wrap:anywhere\">{}</b><span style=\"display:block;font-size:12.5px;color:var(--muted);margin-top:3px\">{label}</span></div></div></td><td style=\"font-size:13px\">{what}</td><td style=\"font-size:13px\">{detail}</td><td>{lockcell}</td></tr>", esc(&t)).ok();
     }
     format!(r#"<section class="card"><div class="head"><h2>What was scanned</h2><p>Every domain, repository and image, what ran on it and what it found. Locks counts exclude safe ones.</p></div>
-<div class="scroll"><table style="table-layout:fixed"><colgroup><col style="width:21%"><col style="width:34%"><col style="width:37%"><col style="width:8%"></colgroup><thead><tr><th>Target</th><th>Engines</th><th>Finding</th><th>Locks</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#)
+<div class="scroll"><table style="table-layout:fixed"><colgroup><col style="width:26%"><col style="width:31%"><col style="width:35%"><col style="width:8%"></colgroup><thead><tr><th>Target</th><th>Engines</th><th>Finding</th><th>Locks</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#)
 }
 
 pub fn html(r: &Report, web: bool) -> String {
@@ -192,7 +209,7 @@ pub fn html(r: &Report, web: bool) -> String {
     if !file_locks.is_empty() {
         let mut rows = String::new();
         for l in file_locks.iter().take(400) {
-            let places = l.places.iter().map(|p| format!("<div><span class=\"k\">{}</span> <span class=\"mono\">{}</span></div>", esc(&p.kind), esc(&p.path))).collect::<String>();
+            let places = l.places.iter().map(|p| format!("<div title=\"{}\">{}<span class=\"mono\">{}</span></div>", esc(&p.kind), crate::ui::icon(crate::ui::place_icon(&p.kind), 14, "#606781"), esc(&p.path))).collect::<String>();
             let hits = l.hits.iter().map(|h| format!("<div class=\"hit\"><span class=\"r\">{}</span><div><b style=\"color:var(--ink)\">{}</b><br>{} <span class=\"muted\">→ {}</span></div></div>", esc(&h.rule), esc(&h.title), esc(&h.detail), esc(&h.effect))).collect::<String>();
             let rank = if l.rank > 0 { Some(format!("Rotate now · #{}", l.rank)) } else { None };
             write!(rows, "<tr><td>{}</td><td class=\"name\"><b>{}</b><span>{}</span><details><summary>Why · {}</summary>{}{}</details></td><td><span class=\"mono\">{}</span></td><td class=\"places\">{}</td><td>{}<div style=\"margin-top:6px;font-size:12.5px\">{}</div></td></tr>",

@@ -105,6 +105,7 @@ pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
         .route("/check", get(check))
+        .route("/assets/brands/{file}", get(crate::ui::serve_brand))
         .route("/report", get(report_page))
         .route("/api/check", get(api))
         .with_state(app)

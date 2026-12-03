@@ -13,6 +13,7 @@ mod server;
 mod ssh;
 mod term;
 mod tls;
+mod ui;
 
 use clap::{Parser, Subcommand};
 use model::*;
@@ -245,6 +246,15 @@ async fn connect(url: &str, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The repository's origin, without any credentials: "github.com/org/repo". Empty if none.
+fn git_remote(repo: &std::path::Path) -> String {
+    let Ok(cfg) = std::fs::read_to_string(repo.join(".git").join("config")) else { return String::new() };
+    let url = cfg.lines().map(str::trim).find_map(|l| l.strip_prefix("url = ")).unwrap_or("").to_string();
+    let url = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("ssh://");
+    let url = url.rsplit_once('@').map(|(_, h)| h).unwrap_or(url).replacen(':', "/", 1).trim_end_matches(".git").to_string();
+    if url.is_empty() { String::new() } else { format!("Hosted at {url}") }
+}
+
 fn run_files(engines: &[EngineRun]) -> usize {
     engines.iter().rev().find(|e| e.name.starts_with("rot8 file scan")).map(|e| e.items).unwrap_or(0)
 }
@@ -347,7 +357,7 @@ async fn main() -> anyhow::Result<()> {
                 progress::emit(serde_json::json!({"t": "repo", "target": repo.display().to_string(), "status": "start"}));
                 progress::emit(serde_json::json!({"t": "now", "text": format!("Scanning {}", repo.display()), "sub": "Keys, certificates, TLS and SSH configs, RSA and ECC in code"}));
                 let (f, nfiles) = files::scan_dir(repo, "Repo");
-                let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32(), note: String::new(), target: repo.display().to_string(), ..Default::default() };
+                let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32(), note: String::new(), target: repo.display().to_string(), detail: git_remote(repo), ..Default::default() };
                 term::engine(&run);
                 engine_event(&run, &repo.display().to_string(), f.len());
                 let nf = f.len();
@@ -355,7 +365,7 @@ async fn main() -> anyhow::Result<()> {
                 let (tf, trun) = engines::theia("dir", &repo.display().to_string()).await;
                 term::engine(&trun);
                 engine_event(&trun, &repo.display().to_string(), tf.len());
-                progress::emit(serde_json::json!({"t": "repo", "target": repo.display().to_string(), "status": "done", "files": run_files(&engines),
+                progress::emit(serde_json::json!({"t": "repo", "target": repo.display().to_string(), "status": "done", "files": run_files(&engines), "remote": git_remote(repo),
                     "findings": nf + tf.len(), "assets": trun.items, "left_out": trun.left_out, "theia": trun.status}));
                 findings.extend(tf); engines.push(trun);
             }
