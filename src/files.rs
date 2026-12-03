@@ -77,6 +77,7 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
 
         // keys and certificates (PEM, plus DER .crt/.cer/.der)
         let mut blocks = if text.contains("-----BEGIN ") { pem_blocks(&text) } else { vec![] };
+        if blocks.iter().filter(|(l, _)| l == "CERTIFICATE").count() >= 20 { blocks.retain(|(l, _)| l != "CERTIFICATE"); }
         if blocks.is_empty() && ["der", "cer", "crt"].contains(&ext.as_str()) && bytes.first() == Some(&0x30) { blocks.push(("CERTIFICATE".into(), bytes.clone())); }
         for (label, der) in blocks {
             if label == "CERTIFICATE" {
@@ -91,8 +92,8 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
             } else if label.contains("PRIVATE KEY") {
                 let k = key_kind(&label, &der);
                 out.push(Finding {
-                    key: format!("key:{}", hex::encode(&sha2_short(&der))), title: name.clone(), what: "Private key file".into(), algorithm: k,
-                    place: place(kind, root, path, None, "Private key file"), internet_facing: false, class: Class::PrivateKey, extra: None,
+                    key: format!("key:{}", place(kind, root, path, None, "").path), title: name.clone(), what: "Private key".into(), algorithm: k,
+                    place: place(kind, root, path, None, "Private key"), internet_facing: false, class: Class::PrivateKey, extra: None,
                 });
             }
         }

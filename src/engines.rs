@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 /// update, not the team's to rotate, so they are counted and left out of the locks.
 pub fn is_trust_store(path: &str) -> bool {
     const P: &[&str] = &["/etc/ssl/certs/", "/etc/ssl1.1/certs/", "/usr/share/ca-certificates/", "/etc/pki/ca-trust/", "/etc/pki/tls/certs/",
-        "/etc/ssl/cert.pem", "/etc/ssl1.1/cert.pem", "ca-certificates.crt", "/certifi/cacert.pem", "/etc/ca-certificates/"];
+        "/etc/ssl/cert.pem", "/etc/ssl1.1/cert.pem", "ca-certificates.crt", "/certifi/cacert.pem", "/etc/ca-certificates/", "/lib/ssl/",
+        "/usr/lib/ssl/", "/usr/local/ssl/certs/"];
     let p = path.replace('\\', "/");
     P.iter().any(|x| p.contains(x))
 }
@@ -31,7 +32,7 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
         run.status = "not installed (go install github.com/cbomkit/cbomkit-theia@latest)".into();
         return (vec![], run);
     };
-    let out = tokio::time::timeout(Duration::from_secs(900), tokio::process::Command::new(bin).args([kind, target]).kill_on_drop(true).output()).await;
+    let out = tokio::time::timeout(Duration::from_secs(900), tokio::process::Command::new(bin).args(if kind == "dir" { vec![kind, target, "--ignore", "__pycache__/,**/__pycache__/,*.pyc,node_modules/,**/node_modules/,.git/,.venv/,venv/,target/,dist/,build/"] } else { vec![kind, target] }).kill_on_drop(true).output()).await;
     run.secs = t.elapsed().as_secs_f32();
     let bom: serde_json::Value = match out {
         Ok(Ok(o)) if o.status.success() => serde_json::from_slice(&o.stdout).unwrap_or_default(),
@@ -51,10 +52,15 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
     };
     let mut out = vec![];
     let mut skipped = std::collections::BTreeSet::new();
+    let mut per_loc: HashMap<String, usize> = HashMap::new();
+    for c in &comps {
+        if c.pointer("/cryptoProperties/assetType").and_then(|a| a.as_str()) == Some("certificate") { *per_loc.entry(loc(c)).or_default() += 1; }
+    }
+    let bundle = |c: &serde_json::Value| per_loc.get(&loc(c)).copied().unwrap_or(0) >= 20;
     for c in &comps {
         let at = c.pointer("/cryptoProperties/assetType").and_then(|a| a.as_str()).unwrap_or("");
         match at {
-            "certificate" if is_trust_store(&loc(c)) => {
+            "certificate" if is_trust_store(&loc(c)) || bundle(c) => {
                 if let Some(s) = c.pointer("/cryptoProperties/certificateProperties/subjectName").and_then(|v| v.as_str()) { skipped.insert(s.to_string()); }
             }
             "certificate" => {
@@ -74,11 +80,11 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
             }
             "related-crypto-material" => {
                 let ty = c.pointer("/cryptoProperties/relatedCryptoMaterialProperties/type").and_then(|v| v.as_str()).unwrap_or("");
-                if ty == "private-key" || ty == "secret-key" {
+                if (ty == "private-key" || ty == "secret-key") && !loc(c).ends_with(".pyc") {
                     let l = loc(c);
                     out.push(Finding {
-                        key: format!("key:theia:{target}:{l}"), title: l.rsplit('/').next().unwrap_or(&l).to_string(),
-                        what: if ty == "private-key" { "Private key file".into() } else { "Secret key".into() },
+                        key: format!("key:{}", place(c).path), title: l.rsplit('/').next().unwrap_or(&l).to_string(),
+                        what: if ty == "private-key" { "Private key".into() } else { "Secret key".into() },
                         algorithm: c.get("name").and_then(|n| n.as_str()).unwrap_or("key").to_string(), place: place(c), internet_facing: false,
                         class: Class::PrivateKey, extra: None,
                     });
