@@ -88,7 +88,8 @@ pub async fn events(State(s): State<DashState>, Path(id): Path<String>, headers:
     StatusCode::NO_CONTENT.into_response()
 }
 
-pub async fn stream(State(s): State<DashState>, Path((view, id)): Path<(String, String)>) -> Response {
+pub async fn stream(State(s): State<DashState>, user: crate::auth::User, Path((view, id)): Path<(String, String)>) -> Response {
+    if crate::dash::ws_for(&s.db, &view, &user).is_none() { return StatusCode::NOT_FOUND.into_response(); }
     let (replay, rx) = {
         let l = s.live.lock().unwrap();
         match l.get(&id) { Some(r) if r.view == view => (r.events.clone(), r.tx.subscribe()), _ => return StatusCode::NOT_FOUND.into_response() }
@@ -149,8 +150,8 @@ details.log{margin-top:20px}details.log summary{cursor:pointer;font-size:13.5px;
 @media (max-width:720px){.track{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:18px}.track:before,.fill{display:none}.rows .r{grid-template-columns:22px 1fr}.rows .r .d,.rows .r .p{grid-column:2}}
 "#;
 
-pub async fn page(State(s): State<DashState>, Path((view, id)): Path<(String, String)>) -> Response {
-    let Some(ws): Option<Ws> = crate::dash::ws_by_view(&s.db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn page(State(s): State<DashState>, user: crate::auth::User, Path((view, id)): Path<(String, String)>) -> Response {
+    let Some(ws): Option<Ws> = crate::dash::ws_for(&s.db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let (target, started, started_ms) = match s.live.lock().unwrap().get(&id) { Some(r) if r.view == view => (r.target.clone(), r.started.clone(), r.started_ms), _ => return (StatusCode::NOT_FOUND, "No such scan").into_response() };
     let body = format!(r#"<style>{LIVE_CSS}</style>
 <div class="lv-top"><div><span class="state" id="state"><span class="dot"></span>Scanning</span><h1>{t}</h1><div class="meta">Started {started}</div></div>
@@ -162,6 +163,7 @@ pub async fn page(State(s): State<DashState>, Path((view, id)): Path<(String, St
 <div class="tops" id="d-tops"></div></section>
 <section class="sec" id="sec-ep" style="display:none"><div class="sec-h"><h2>Public endpoints</h2><span id="ep-note"></span></div>
 <div class="big" id="ep-big">0<em>checked</em></div><div class="sbar" id="ep-bar"></div><div class="chips" id="ep-chips"></div></section>
+<section class="sec" id="sec-db" style="display:none"><div class="sec-h"><h2>Databases</h2><span id="db-note">TLS on each database connection</span></div><div class="rows" id="dbs"></div></section>
 <section class="sec" id="sec-repo" style="display:none"><div class="sec-h"><h2>Repositories</h2><span id="repo-note"></span></div><div class="rows" id="repos"></div></section>
 <section class="sec" id="sec-img" style="display:none"><div class="sec-h"><h2>Container images</h2><span id="img-note">TLS library and crypto assets in each image</span></div><div class="rows" id="imgs"></div></section>
 <details class="log"><summary>Scanner log</summary><div class="logbox" id="log"></div></details>
@@ -170,7 +172,7 @@ const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,
 const T0={started_ms}; let done=false, endAt=0, at='';
 const fmt=ms=>{{const s=Math.max(0,Math.floor(ms/1000));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}};
 setInterval(()=>{{if(!done)$('timer').firstChild.nodeValue=fmt(Date.now()-T0);}},500);
-const STAGES={{discovery:'Discovery',endpoints:'Endpoints',repos:'Repositories',images:'Images',rank:'Ranking'}};
+const STAGES={{discovery:'Discovery',endpoints:'Endpoints',dbs:'Databases',repos:'Repositories',images:'Images',rank:'Ranking'}};
 let order=['discovery','endpoints','repos','images','rank'], st={{}}, startT={{}}, subT={{}};
 const secs=hms=>{{const p=(hms||'0:0:0').split(':').map(Number);return p[0]*3600+p[1]*60+p[2];}};
 function drawTrack(){{
@@ -192,6 +194,7 @@ function epDraw(){{const n=ep.ok+ep.bad+ep.na;$('ep-big').innerHTML=ep.ok+' of '
 const B=(n,s)=>n?'<img src="/assets/brands/'+n+'.svg" width="'+s+'" height="'+s+'" alt="" style="display:block;width:'+s+'px;height:'+s+'px;object-fit:contain">':'';
 const imgLogo=n=>{{const b=n.split('/').pop().split(/[:@]/)[0].toLowerCase();const m=[['nginx','nginx'],['node','nodedotjs'],['python','python'],['redis','redis'],['postgres','postgresql'],['mongo','mongodb'],['alpine','alpinelinux'],['debian','debian'],['ubuntu','ubuntu'],['rust','rust']].find(([k])=>b.startsWith(k));return m?m[1]:'docker';}};
 const osLogo=o=>{{o=(o||'').toLowerCase();return o.includes('alpine')?'alpinelinux':o.includes('debian')?'debian':o.includes('ubuntu')?'ubuntu':'';}};
+const DBL={{PostgreSQL:'postgresql',MySQL:'mysql',Redis:'redis',MongoDB:'mongodb'}};
 const PROV={{Cloudflare:'cloudflare',Vercel:'vercel',Netlify:'netlify',Fastly:'fastly',Akamai:'akamai',Heroku:'heroku','GitHub Pages':'github'}};
 const logos=(arr)=>'<div class="lg">'+arr.filter(Boolean).map(n=>'<span class="lgb">'+B(n,20)+'</span>').join('')+'</div>';
 const row=(id,cls,title,sub,detail,pill,lg)=>'<div class="r" id="'+id+'"><div class="ic '+cls+'"></div><div class="t">'+(lg||'')+'<div class="nm">'+title+(sub?'<small>'+sub+'</small>':'')+'</div></div><div class="d">'+detail+'</div><div class="p">'+(pill||'')+'</div></div>';
@@ -202,14 +205,22 @@ function put(box,id,html){{const old=$(id);if(old)old.outerHTML=html;else $(box)
 let nrep=0,nrepDone=0,nimg=0,nimgDone=0,canDo=0,cannot=0;
 const es=new EventSource(location.pathname+'/events');
 es.onmessage=m=>{{const e=JSON.parse(m.data);at=e.at||at;
- if(e.t==='plan'){{order=['discovery','endpoints'].filter(k=>e.domain).concat((e.repos||[]).length?['repos']:[]).concat((e.images||[]).length?['images']:[]).concat(['rank']);drawTrack();
+ if(e.t==='plan'){{order=['discovery','endpoints'].filter(k=>e.domain).concat((e.dbs||[]).length?['dbs']:[]).concat((e.repos||[]).length?['repos']:[]).concat((e.images||[]).length?['images']:[]).concat(['rank']);drawTrack();
    nrep=(e.repos||[]).length;nimg=(e.images||[]).length;
    if(e.domain)$('sec-ep').style.display='block';
+   if((e.dbs||[]).length){{$('sec-db').style.display='block';(e.dbs||[]).forEach(d=>{{const id=rid(d.host+':'+d.port);put('dbs',id,row(id,'',esc(d.host+':'+d.port),esc(d.kind),'<span class="q">Queued</span>','',logos([DBL[d.kind]])));}});}}
    if(nrep){{$('sec-repo').style.display='block';(e.repos||[]).forEach(r=>put('repos',rid(r),row(rid(r),'',esc(r),'','<span class="q">Queued</span>','',repoLg(''))));}}
    if(nimg){{$('sec-img').style.display='block';(e.images||[]).forEach(r=>put('imgs',rid(r),row(rid(r),'',esc(r),'','<span class="q">Queued</span>','',imgLg(r,''))));}}}}
  else if(e.t==='now'){{$('now-t').textContent=e.text||'';$('now-s').textContent=e.sub||'';}}
  else if(e.t==='stage'){{stage(e.id,e.status,e);if(e.label)log(esc(e.label));}}
  else if(e.t==='hosts'){{$('sec-ep').style.display='block';$('ep-note').textContent=e.count+' hosts found from '+e.candidates+' candidate names';const el=$('sub-discovery');log('Found '+e.count+' public hostnames');}}
+ else if(e.t==='endpoint'&&e.db){{const id=rid(e.host+':'+e.port);$('sec-db').style.display='block';
+   let cls,pill,detail;
+   if(e.error){{cls='warn';pill='<span class="pill later">No answer</span>';detail=esc(e.error);}}
+   else if(e.plaintext){{cls='bad';pill='<span class="pill now">No TLS</span>';detail='<b>Accepts unencrypted connections</b>';}}
+   else if(e.pq){{cls='ok';pill='<span class="pill safe">✓ Post-quantum</span>';detail='<b>'+esc(e.kx)+'</b> · '+esc(e.protocol);}}
+   else{{cls='warn';pill='<span class="pill next">Classical TLS</span>';detail='<b>'+esc(e.kx)+'</b> · '+esc(e.protocol);}}
+   put('dbs',id,row(id,cls,esc(e.host+':'+e.port),esc(e.db),detail,pill,logos([DBL[e.db]])));}}
  else if(e.t==='endpoint'){{const ok=!e.error;const k=!ok?'na':e.pq?'ok':'bad';ep[k]++;epDraw();
    const c=k==='ok'?'#32a071':k==='bad'?'#d92d20':'#cfd4e2';
    $('ep-chips').insertAdjacentHTML('beforeend','<span class="chip" title="'+esc((e.protocol||'')+' '+(e.kx||e.error||'')+' · '+(e.provider||'own server'))+'"><i style="background:'+c+'"></i>'+esc(e.host)+(PROV[e.provider]?B(PROV[e.provider],13):'')+'</span>');

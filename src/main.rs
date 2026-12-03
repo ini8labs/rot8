@@ -1,11 +1,14 @@
 //! rot8: find every RSA and elliptic-curve lock, rank it, and say how to rotate it.
+mod auth;
 mod dash;
 mod discover;
 mod live;
+mod onboard;
 mod progress;
 mod engines;
 mod files;
 mod imageinfo;
+mod kube;
 mod model;
 mod report;
 mod rules;
@@ -68,9 +71,18 @@ enum Cmd {
         domain: Option<String>,
         #[arg(long = "repos")]
         repos: Vec<PathBuf>,
-        /// Container images to scan with cbomkit-theia (needs Docker), e.g. nginx:1.27
+        /// Container images to scan (read straight from the registry), e.g. nginx:1.27
         #[arg(long = "images")]
         images: Vec<String>,
+        /// Databases to check, e.g. postgres://db.internal:5432, mysql://…:3306, rediss://…:6380, mongodb://…:27017
+        #[arg(long = "db")]
+        dbs: Vec<String>,
+        /// Run inside a Kubernetes cluster: find running images, TLS services and databases on its own
+        #[arg(long)]
+        kubernetes: bool,
+        /// Also scan every image the repositories reference (by default only database images are added)
+        #[arg(long)]
+        all_repo_images: bool,
         #[arg(long = "host")]
         hosts: Vec<String>,
         #[arg(long)]
@@ -107,6 +119,12 @@ enum Cmd {
     },
     /// Stop uploading: forget the connected workspace
     Disconnect,
+    /// Connect this machine to your Rot8 dashboard: confirm a code in the browser, no key to copy
+    Login {
+        /// Dashboard address (default: $ROT8_URL, else https://rot8.io)
+        #[arg(long)]
+        url: Option<String>,
+    },
     /// Run the Rot8 website locally (domain check in the browser)
     Serve {
         #[arg(long, default_value_t = 8088)]
@@ -226,8 +244,52 @@ fn config_path() -> PathBuf {
 }
 
 fn connected() -> Option<(String, String, String)> {
+    // containers, Kubernetes and CI: ROT8_URL + ROT8_KEY (set by whoever runs the agent)
+    if let (Ok(u), Ok(k)) = (std::env::var("ROT8_URL"), std::env::var("ROT8_KEY")) {
+        if !u.is_empty() && !k.is_empty() { return Some((u.trim_end_matches('/').to_string(), k, String::new())); }
+    }
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config_path()).ok()?).ok()?;
     Some((v.get("url")?.as_str()?.to_string(), v.get("key")?.as_str()?.to_string(), v.get("workspace")?.as_str().unwrap_or("").to_string()))
+}
+
+fn save_config(base: &str, key: &str, name: &str) -> anyhow::Result<()> {
+    let p = config_path();
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    std::fs::write(&p, serde_json::to_vec_pretty(&serde_json::json!({"url": base, "key": key, "workspace": name}))?)?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?; }
+    Ok(())
+}
+
+/// `rot8 login`: device flow. The dashboard shows the same code; the user confirms it there.
+async fn login(url: Option<String>) -> anyhow::Result<()> {
+    let base = url.or_else(|| std::env::var("ROT8_URL").ok()).unwrap_or_else(|| "https://rot8.io".into()).trim_end_matches('/').to_string();
+    let host = std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let c = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
+    let v: serde_json::Value = c.post(format!("{base}/api/device/start")).json(&serde_json::json!({"name": host})).send().await
+        .map_err(|e| anyhow::anyhow!("could not reach {base}: {e}"))?.json().await?;
+    let (code, uc, verify) = (v["device_code"].as_str().unwrap_or("").to_string(), v["user_code"].as_str().unwrap_or(""), v["verify_url"].as_str().unwrap_or(""));
+    anyhow::ensure!(!code.is_empty(), "the dashboard did not start a login");
+    println!("\n  Confirm this code in your browser:  \x1b[1m{uc}\x1b[0m\n  {verify}\n");
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener).arg(verify).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    let interval = v["interval"].as_u64().unwrap_or(2);
+    for _ in 0..(900 / interval) {
+        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        let p: serde_json::Value = match c.post(format!("{base}/api/device/poll")).json(&serde_json::json!({"device_code": code})).send().await { Ok(r) => r.json().await.unwrap_or_default(), Err(_) => continue };
+        match p["status"].as_str().unwrap_or("") {
+            "approved" => {
+                let (key, ws) = (p["key"].as_str().unwrap_or(""), p["workspace"].as_str().unwrap_or("your workspace"));
+                save_config(&base, key, ws)?;
+                println!("  Connected to {ws}. Every scan from this machine now streams to {base}.\n  Try: rot8 scan --domain yourcompany.com --repos .\n");
+                return Ok(());
+            }
+            "denied" => anyhow::bail!("the login was refused in the browser"),
+            "expired" => anyhow::bail!("the code expired; run rot8 login again"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("timed out waiting for the browser")
 }
 
 /// `rot8 connect`: checks the key with the dashboard, then saves it (readable by this user only).
@@ -253,6 +315,19 @@ fn git_remote(repo: &std::path::Path) -> String {
     let url = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("ssh://");
     let url = url.rsplit_once('@').map(|(_, h)| h).unwrap_or(url).replacen(':', "/", 1).trim_end_matches(".git").to_string();
     if url.is_empty() { String::new() } else { format!("Hosted at {url}") }
+}
+
+/// postgres://host:5432, postgresql://, mysql://, mariadb://, redis://, rediss://, mongodb://  → (host, label, port, kind)
+fn parse_db(u: &str) -> Option<(String, String, u16, &'static str)> {
+    let (scheme, rest) = u.split_once("://")?;
+    let (kind, default_port) = match scheme.to_lowercase().as_str() {
+        "postgres" | "postgresql" => ("PostgreSQL", 5432), "mysql" | "mariadb" => ("MySQL", 3306),
+        "redis" | "rediss" => ("Redis", 6379), "mongodb" => ("MongoDB", 27017), _ => return None,
+    };
+    let hostport = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest).split(['/', '?']).next()?;
+    let (host, port) = match hostport.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse().ok()?), None => (hostport.to_string(), default_port) };
+    if host.is_empty() { return None; }
+    Some((host.clone(), format!("{scheme}://{host}:{port}"), port, kind))
 }
 
 fn run_files(engines: &[EngineRun]) -> usize {
@@ -334,23 +409,81 @@ async fn main() -> anyhow::Result<()> {
             term::summary(&r, &out.display().to_string());
             deliver(&r, upload, key, yes, no_upload, live).await?;
         }
-        Cmd::Scan { domain, repos, images, hosts, ssh, no_ct, limit, data_years, upload, key, yes, no_upload, out } => {
+        Cmd::Scan { domain, repos, mut images, dbs, kubernetes, all_repo_images, hosts, ssh, no_ct, limit, data_years, upload, key, yes, no_upload, out } => {
             term::header("scan");
             term::start_spinner();
             let mut eps = vec![];
             let mut engines = vec![];
             let mut notes = vec![];
             let mut outside_findings = vec![];
-            let target = domain.clone().map(|d| discover::clean(&d)).unwrap_or_else(|| repos.first().map(|p| p.display().to_string()).or_else(|| images.first().cloned()).unwrap_or_default());
+            let domain = domain.or_else(|| std::env::var("ROT8_DOMAIN").ok().filter(|d| !d.is_empty()));
+            // databases to check: given with --db, plus what the cluster runs
+            let mut db_targets: Vec<(String, String, u16, &'static str)> = vec![];
+            for d in &dbs { match parse_db(d) { Some(t) => db_targets.push(t), None => anyhow::bail!("not a database address: {d} (try postgres://host:5432)") } }
+            let mut tls_services: Vec<(String, u16)> = vec![];
+            if kubernetes {
+                let k = kube::discover().await?;
+                notes.push(format!("Kubernetes: {} namespaces, {} images in use, {} services with TLS or database ports.", k.namespaces, k.images.len(), k.services.len()));
+                for i in k.images { if !images.contains(&i) { images.push(i); } }
+                for s in k.services {
+                    match s.db { Some(kind) => db_targets.push((s.host.clone(), kind.to_string(), s.port, kind)), None => tls_services.push((s.host, s.port)) }
+                }
+            }
+            // images the repositories use: database images by default, every image with --all-repo-images
+            for repo in &repos {
+                for i in files::referenced_images(repo) {
+                    if (all_repo_images || files::db_kind_of_image(&i).is_some()) && !images.contains(&i) {
+                        notes.push(format!("{i} is referenced in {}{}; scanned as an image.", repo.display(), files::db_kind_of_image(&i).map(|k| format!(" ({k} database)")).unwrap_or_default()));
+                        images.push(i);
+                    }
+                }
+            }
+            const MAX_IMAGES: usize = 40;
+            if images.len() > MAX_IMAGES { notes.push(format!("{} images found; the first {MAX_IMAGES} were scanned.", images.len())); images.truncate(MAX_IMAGES); }
+            let target = domain.clone().map(|d| discover::clean(&d)).unwrap_or_else(|| if kubernetes { "Kubernetes cluster".into() } else {
+                repos.first().map(|p| p.display().to_string()).or_else(|| images.first().cloned()).or_else(|| db_targets.first().map(|d| d.0.clone())).unwrap_or_default() });
             let live = go_live(&target, "scan", &upload, &key, yes, no_upload).await;
             progress::emit(serde_json::json!({"t": "plan", "domain": domain.as_ref().map(|d| discover::clean(d)),
-                "repos": repos.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(), "images": images}));
+                "repos": repos.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(), "images": images,
+                "dbs": db_targets.iter().map(|d| serde_json::json!({"host": d.0, "port": d.2, "kind": d.3})).collect::<Vec<_>>()}));
             if let Some(d) = &domain {
                 let d = discover::clean(d);
                 anyhow::ensure!(discover::valid_domain(&d), "not a domain: {d}");
                 let (e, f, run, n) = outside(&d, &hosts, &ssh, !no_ct, limit).await;
                 term::engine(&run);
                 eps = e; engines.push(run); notes.extend(n); outside_findings = f;
+            }
+            if !db_targets.is_empty() || !tls_services.is_empty() {
+                let t = Instant::now();
+                progress::emit(serde_json::json!({"t": "stage", "id": "dbs", "status": "start", "label": format!("Checking {} databases and {} internal TLS services", db_targets.len(), tls_services.len())}));
+                progress::emit(serde_json::json!({"t": "now", "text": format!("Checking {} databases", db_targets.len()), "sub": "PostgreSQL and MySQL switch to TLS inside their protocol; Redis and MongoDB use TLS directly"}));
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+                let mut tasks = vec![];
+                for (host, _, port, kind) in db_targets.clone() {
+                    let sem = sem.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let _p = sem.acquire().await;
+                        let pre = match kind { "PostgreSQL" => tls::Prelude::Postgres, "MySQL" => tls::Prelude::Mysql, _ => tls::Prelude::None };
+                        tls::probe_with(&host, port, pre, kind).await
+                    }));
+                }
+                for (host, port) in tls_services.clone() {
+                    let sem = sem.clone();
+                    tasks.push(tokio::spawn(async move { let _p = sem.acquire().await; tls::probe(&host, port).await }));
+                }
+                let mut n = 0;
+                for task in tasks {
+                    if let Ok(e) = task.await {
+                        progress::emit(serde_json::json!({"t": "endpoint", "host": e.host, "port": e.port, "protocol": e.protocol, "kx": e.kx, "pq": e.pq,
+                            "provider": null, "error": e.error, "db": e.db, "plaintext": e.plaintext}));
+                        eps.push(e); n += 1;
+                    }
+                }
+                let run = EngineRun { name: "rot8 database and service TLS check".into(), what: "Databases".into(), status: "ok".into(), items: n, secs: t.elapsed().as_secs_f32(),
+                    target: "databases and internal services".into(), ..Default::default() };
+                term::engine(&run);
+                engines.push(run);
+                progress::emit(serde_json::json!({"t": "stage", "id": "dbs", "status": "done"}));
             }
             let mut findings = outside_findings;
             if !repos.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "repos", "status": "start", "label": format!("Scanning {} repositories", repos.len())})); }
@@ -406,10 +539,22 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Serve { port, bind, data } => server::run(port, &bind, &data).await?,
         Cmd::Connect { url, key } => connect(&url, &key).await?,
+        Cmd::Login { url } => login(url).await?,
         Cmd::Disconnect => {
             let p = config_path();
             if p.exists() { std::fs::remove_file(&p)?; println!("\n  Disconnected. Scans will no longer upload.\n"); } else { println!("\n  Not connected.\n"); }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_database_addresses() {
+        assert_eq!(super::parse_db("postgres://app:pw@db.internal:6543/orders"), Some(("db.internal".into(), "postgres://db.internal:6543".into(), 6543, "PostgreSQL")));
+        assert_eq!(super::parse_db("mysql://db.internal").map(|d| d.2), Some(3306));
+        assert_eq!(super::parse_db("rediss://cache:6380").map(|d| d.3), Some("Redis"));
+        assert!(super::parse_db("http://x").is_none());
+    }
 }

@@ -42,7 +42,54 @@ struct Hs {
     cert: Option<Vec<u8>>,
 }
 
-async fn handshake(host: &str, port: u16, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion])
+/// What to say before TLS starts: nothing (HTTPS, Redis/MongoDB with TLS), or the database's own
+/// "switch to TLS" request (PostgreSQL SSLRequest, MySQL SSL request packet).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Prelude { None, Postgres, Mysql }
+
+/// Marker in errors when the server answered but has TLS switched off.
+pub const NO_TLS: &str = "TLS is not enabled";
+
+async fn prelude(s: &mut TcpStream, p: Prelude) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    match p {
+        Prelude::None => Ok(()),
+        Prelude::Postgres => {
+            s.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]).await?;
+            let mut b = [0u8; 1];
+            timeout(Duration::from_secs(5), s.read_exact(&mut b)).await??;
+            anyhow::ensure!(b[0] == b'S', "{NO_TLS}");
+            Ok(())
+        }
+        Prelude::Mysql => {
+            let mut h = [0u8; 4];
+            timeout(Duration::from_secs(5), s.read_exact(&mut h)).await??;
+            let n = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
+            anyhow::ensure!(n > 0 && n < 65536, "not a MySQL server");
+            let mut g = vec![0u8; n];
+            timeout(Duration::from_secs(5), s.read_exact(&mut g)).await??;
+            anyhow::ensure!(g[0] != 0xff, "the server refused the connection");
+            // protocol version, server version (NUL-terminated), connection id (4), auth data (8), filler (1), capabilities (2)
+            let i = 1 + g[1..].iter().position(|b| *b == 0).ok_or_else(|| anyhow::anyhow!("not a MySQL server"))? + 1 + 4 + 8 + 1;
+            anyhow::ensure!(g.len() >= i + 2, "not a MySQL server");
+            let caps = u16::from_le_bytes([g[i], g[i + 1]]);
+            anyhow::ensure!(caps & 0x0800 != 0, "{NO_TLS}");
+            let mut req = vec![32, 0, 0, h[3].wrapping_add(1)];
+            req.extend_from_slice(&(0x0800u32 | 0x0200 | 0x8000 | 0x0008_0000).to_le_bytes());
+            req.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+            req.push(0x2d);
+            req.extend_from_slice(&[0u8; 23]);
+            s.write_all(&req).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn handshake(host: &str, port: u16, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion]) -> anyhow::Result<Hs> {
+    handshake_with(host, port, Prelude::None, groups, versions).await
+}
+
+async fn handshake_with(host: &str, port: u16, pre: Prelude, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion])
     -> anyhow::Result<Hs> {
     let mut p = aws_lc_rs::default_provider();
     p.kx_groups = groups;
@@ -52,7 +99,8 @@ async fn handshake(host: &str, port: u16, groups: Vec<&'static dyn SupportedKxGr
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Inspect(p)))
         .with_no_client_auth();
-    let tcp = timeout(Duration::from_secs(6), TcpStream::connect((host, port))).await??;
+    let mut tcp = timeout(Duration::from_secs(6), TcpStream::connect((host, port))).await??;
+    prelude(&mut tcp, pre).await?;
     let name = ServerName::try_from(host.to_string())?;
     let tls = timeout(Duration::from_secs(8), TlsConnector::from(Arc::new(cfg)).connect(name, tcp)).await??;
     let (_, c) = tls.get_ref();
@@ -80,6 +128,11 @@ fn group_name(g: rustls::NamedGroup) -> String {
 }
 
 pub async fn probe(host: &str, port: u16) -> Endpoint {
+    probe_with(host, port, Prelude::None, "").await
+}
+
+/// Like `probe`, for databases: `pre` asks the server to switch to TLS first; `proto` names the database.
+pub async fn probe_with(host: &str, port: u16, pre: Prelude, proto: &str) -> Endpoint {
     let t = Instant::now();
     // a host that does not answer on the port is reported once, without two slow handshakes
     match timeout(Duration::from_secs(4), TcpStream::connect((host, port))).await {
@@ -98,8 +151,8 @@ pub async fn probe(host: &str, port: u16) -> Endpoint {
         }
     }
     let all = &[&rustls::version::TLS13, &rustls::version::TLS12][..];
-    let pq = handshake(host, port, vec![kx_group::X25519MLKEM768], &[&rustls::version::TLS13]).await;
-    let classic = handshake(host, port, vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], all).await;
+    let pq = handshake_with(host, port, pre, vec![kx_group::X25519MLKEM768], &[&rustls::version::TLS13]).await;
+    let classic = handshake_with(host, port, pre, vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], all).await;
     let mut ep = Endpoint::new(host, port, "");
     ep.pq = pq.is_ok();
     match (&pq, classic) {
@@ -123,6 +176,17 @@ pub async fn probe(host: &str, port: u16) -> Endpoint {
                                 ep.protocol = "Legacy TLS".into();
                                 "No TLS 1.2 ECDHE or TLS 1.3: legacy RSA key exchange or an old protocol".into()
                             } else { msg });
+        }
+    }
+    if !proto.is_empty() {
+        ep.db = proto.to_string();
+        if ep.error.as_deref().map(|e| e.contains(NO_TLS)).unwrap_or(false) {
+            ep.error = None;
+            ep.plaintext = true;
+            ep.protocol = format!("{proto} without TLS");
+            ep.kx = "none".into();
+        } else if ep.error.is_none() {
+            ep.protocol = format!("{proto} · {}", ep.protocol);
         }
     }
     ep.ms = t.elapsed().as_millis() as u64;

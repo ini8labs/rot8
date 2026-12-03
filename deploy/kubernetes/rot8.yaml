@@ -1,0 +1,81 @@
+# Rot8 agent for Kubernetes: a daily CronJob that scans from inside the cluster.
+# It lists pods (to find the images in use) and services (to find TLS endpoints and databases).
+# It reads no secrets and changes nothing.
+#   kubectl create namespace rot8
+#   kubectl -n rot8 create secret generic rot8 --from-literal=key=r8k_your_agent_key
+#   kubectl apply -f __ROT8_URL__/kubernetes.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rot8
+  namespace: rot8
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rot8-read
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "namespaces"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rot8-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rot8-read
+subjects:
+  - kind: ServiceAccount
+    name: rot8
+    namespace: rot8
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rot8
+  namespace: rot8
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          serviceAccountName: rot8
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+          containers:
+            - name: rot8
+              image: ghcr.io/ini8labs/rot8:latest
+              args: ["scan", "--kubernetes", "--out", "/tmp/rot8-out"]
+              env:
+                - name: ROT8_URL
+                  value: "__ROT8_URL__"
+                - name: ROT8_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: rot8
+                      key: key
+                # optional: also check a domain's public endpoints
+                # - name: ROT8_DOMAIN
+                #   value: "yourcompany.com"
+              resources:
+                requests: { cpu: 100m, memory: 256Mi }
+                limits: { cpu: "1", memory: 1Gi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: tmp
+              emptyDir: {}

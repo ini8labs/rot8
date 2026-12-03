@@ -20,7 +20,7 @@ pub fn engine(e: &EngineRun) {
         return;
     }
     let ok = if e.status == "ok" { format!("{GRN}✓{R}") } else { format!("{AMB}!{R}") };
-    println!("  {ok} {B}{:<9}{R} {:<30} {:<18} {DIM}{}{R}", e.what, e.name, format!("{} {}", e.items, if e.what == "Outside" { "endpoints" } else if e.name == "cbomkit-theia" { "assets" } else if e.name.starts_with("rot8 image") { "TLS packages" } else { "files" }),
+    println!("  {ok} {B}{:<9}{R} {:<30} {:<18} {DIM}{}{R}", e.what, e.name, format!("{} {}", e.items, if e.what == "Outside" { "endpoints" } else if e.what == "Databases" { "targets" } else if e.name == "cbomkit-theia" { "assets" } else if e.name.starts_with("rot8 image") { "TLS packages" } else { "files" }),
              if e.status == "ok" { format!("{:.1}s", e.secs) } else { e.status.clone() });
 }
 
@@ -115,6 +115,12 @@ pub fn on_event(v: &serde_json::Value) {
     match s("t").as_str() {
         "now" => status(if s("sub").is_empty() { s("text") } else { format!("{} · {}", s("text"), s("sub")) }),
         "hosts" => line(&format!("  {B}Outside{R}     {} public hosts from {} candidate names", n("count"), n("candidates"))),
+        "endpoint" if !s("db").is_empty() => {
+            let (mark, col, what) = if !s("error").is_empty() { ("–", GRY, "no answer".to_string()) }
+                else if v.get("plaintext").and_then(|x| x.as_bool()) == Some(true) { ("✗", RED, "no TLS: accepts plaintext".to_string()) }
+                else if v.get("pq").and_then(|x| x.as_bool()) == Some(true) { ("✓", GRN, s("kx")) } else { ("✗", AMB, format!("{} (classical)", s("kx"))) };
+            line(&format!("  {B}Database{R}    {col}{mark}{R} {}{}{col}{what}{R}", pad(&format!("{}:{}", s("host"), n("port")), 32), pad(&s("db"), 12)));
+        }
         "endpoint" => {
             let mut shown = SHOWN.lock().unwrap();
             let (mark, col) = if !s("error").is_empty() { ("–", GRY) } else if v.get("pq").and_then(|x| x.as_bool()) == Some(true) { ("✓", GRN) } else { ("✗", RED) };

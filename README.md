@@ -42,16 +42,16 @@ Point `rot8 scan` at your repositories for the inside view.
   <em>The report for <code>examples/demo-repo</code>: an internal CA committed twice merges into one lock, and the nginx edge config is a one-line fix.</em>
 </p>
 
-**Get started** (needs [Rust](https://rustup.rs)):
+**Get started** in a minute (macOS and Linux):
 
 ```bash
-git clone https://github.com/ini8labs/rot8 && cd rot8
-cargo build --release
-
-./target/release/rot8 check example.com                    # outside view of a domain
-./target/release/rot8 scan --repos examples/demo-repo      # inside view of a repository
-./target/release/rot8 serve                                # website + dashboard, on http://localhost:8088
+curl -fsSL https://raw.githubusercontent.com/ini8labs/rot8/main/scripts/install.sh | sh
+rot8 check example.com                                     # outside view of a domain
+rot8 scan --repos . --images nginx:1.27 --db postgres://db.internal:5432
 ```
+
+Then sign in to the dashboard, run `rot8 login`, and every scan streams there live.
+To build from source instead: `cargo build --release` (needs [Rust](https://rustup.rs)).
 
 Every run writes `rot8-report.html`, `rot8-report.json` and `rot8-cbom.json` to `rot8-out/`.
 
@@ -77,6 +77,25 @@ and Rot8 runs it on every repository and image you scan, merging its findings in
 | **Container images** | Certificates, keys and crypto configs inside images, through [cbomkit-theia](https://github.com/cbomkit/cbomkit-theia) | Image locks in the same report; the OS trust store's public root CAs are counted and left out |
 | **Decision model** | Each lock, how long its data must stay secret, and the size of the fix | A priority (Rotate now, Next, Later, Vendor, Safe), the rules that fired, and the exact change |
 | **Outputs** | | An HTML report, JSON, and a CycloneDX 1.6 CBOM for your audit tools |
+
+## Run the agent anywhere
+
+| Where | How | Good for |
+|---|---|---|
+| **Terminal** | `curl -fsSL …/install.sh \| sh`, then `rot8 login` (confirm a code in the browser) | Laptops and jump hosts |
+| **Docker** | `docker run --rm -e ROT8_URL=… -e ROT8_KEY=… -v "$PWD:/scan:ro" ghcr.io/ini8labs/rot8 scan --repos /scan` | Anywhere with a container runtime; includes cbomkit-theia |
+| **Kubernetes** | `kubectl apply -f deploy/kubernetes/rot8.yaml` (a daily CronJob) | Finds the cluster's own images, TLS services and databases (`rot8 scan --kubernetes`); lists pods and services only |
+| **CI** | `rot8 scan --repos .` in any pipeline with `ROT8_URL` and `ROT8_KEY` | Every push |
+
+Containers, Kubernetes and CI use an **agent key** (created on the dashboard's Agents page) through `ROT8_URL` and `ROT8_KEY`.
+
+## Databases
+
+Rot8 finds databases and checks how connections to them are protected:
+
+- **Live:** `--db postgres://host:5432`, `mysql://`, `redis://`/`rediss://`, `mongodb://`. PostgreSQL and MySQL switch to TLS inside their own protocol; Rot8 speaks that handshake, then checks for hybrid post-quantum key exchange. A database that answers without TLS is flagged first (rule D1).
+- **In Kubernetes:** services on database ports (5432, 3306, 6379, 27017) or with database names are checked automatically.
+- **In repositories:** connection strings that do not require TLS (`sslmode=disable`, `redis://`) are flagged (D3), with credentials stripped; database images in Dockerfiles, compose and Kubernetes files (PostgreSQL, MySQL, Redis, MongoDB…) are scanned as images, so you learn whether the database's OpenSSL can do post-quantum at all.
 
 ## When to reach for Rot8
 
@@ -176,6 +195,26 @@ snippets are removed before upload and keys are never part of a report. The dash
 <p align="center">
   <img src="docs/images/dashboard.png" alt="The Rot8 dashboard overview: readiness score 62 with a trend from 54, nine locks by priority, and the one lock to rotate now" width="900">
 </p>
+
+---
+
+## Hosting the dashboard
+
+`rot8 serve` is the website, the dashboard and the API in one binary with one SQLite file. Put it behind
+HTTPS (Caddy, nginx, a cloud load balancer) and set:
+
+| Variable | What it does |
+|---|---|
+| `ROT8_BASE_URL` | Public address, e.g. `https://rot8.example.com` (links in emails, Google redirect, install script) |
+| `ROT8_GOOGLE_CLIENT_ID`, `ROT8_GOOGLE_CLIENT_SECRET` | Sign in with Google (redirect URI: `$ROT8_BASE_URL/auth/google/callback`) |
+| `ROT8_RESEND_KEY`, `ROT8_MAIL_FROM` | Sign-in links by email through [Resend](https://resend.com) |
+
+```bash
+ROT8_BASE_URL=https://rot8.example.com rot8 serve --bind 0.0.0.0 --port 8088 --data /var/lib/rot8/rot8.db
+```
+
+Sign-in is by Google or by a one-time email link (15 minutes); sessions are HttpOnly, SameSite cookies;
+every dashboard page checks workspace membership; agent keys are stored hashed and can be revoked.
 
 ---
 

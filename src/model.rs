@@ -76,12 +76,18 @@ pub struct Endpoint {
     pub provider: Option<String>,
     pub managed: bool,
     pub found_by: Vec<String>,
+    /// Database kind when this endpoint is a database ("PostgreSQL", "MySQL", "Redis", "MongoDB")
+    #[serde(default)]
+    pub db: String,
+    /// The database answered but does not offer TLS at all
+    #[serde(default)]
+    pub plaintext: bool,
 }
 
 impl Endpoint {
     pub fn new(host: &str, port: u16, protocol: &str) -> Self {
         Endpoint { host: host.into(), port, protocol: protocol.into(), kx: String::new(), pq: false, suite: String::new(), cert: None, error: None,
-                   ms: 0, ip: String::new(), provider: None, managed: false, found_by: vec![] }
+                   ms: 0, ip: String::new(), provider: None, managed: false, found_by: vec![], db: String::new(), plaintext: false }
     }
 }
 
@@ -104,6 +110,8 @@ pub enum Class {
     TlsEndpoint { protocol: String, pq: bool, legacy: bool, managed: Option<String> },
     VendorService { provider: String },
     ImageTls { capable: bool, summary: String },
+    DbEndpoint { kind: String, tls: bool, pq: bool },
+    DbConn { kind: String },
     SshEndpoint { pq: bool },
     TlsConfig { pq: bool, tls13: bool, line: Option<String> },
     SshConfig { pq: bool },

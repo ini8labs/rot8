@@ -17,13 +17,13 @@ mod icons {
     files!("icons"; "layout-dashboard", "lock", "route", "scale", "history", "settings", "upload", "rotate-cw", "clock", "hourglass", "building-2",
         "shield-check", "zap", "arrow-up-right", "x", "code", "calendar", "mail", "globe", "container", "folder-git-2", "git-branch", "chevron-right",
         "chevron-down", "arrow-right", "download", "refresh-cw", "file-code-2", "file-text", "circle-check", "triangle-alert", "info", "search", "plus",
-        "server", "hard-drive", "key-round", "package");
+        "server", "hard-drive", "key-round", "package", "database");
     pub fn get(name: &str) -> Option<&'static str> { raw(name) }
 }
 
 mod brands {
-    files!("brands"; "akamai", "alpinelinux", "cloudflare", "debian", "docker", "fastly", "git", "github", "googlecloud", "heroku", "ini8", "kubernetes",
-        "mongodb", "netlify", "nginx", "nodedotjs", "openssl", "postgresql", "python", "redis", "rust", "ubuntu", "vercel");
+    files!("brands"; "akamai", "alpinelinux", "cloudflare", "debian", "docker", "fastly", "git", "github", "google", "googlecloud", "heroku", "ini8", "kubernetes",
+        "mongodb", "mysql", "netlify", "nginx", "nodedotjs", "openssl", "postgresql", "python", "redis", "rust", "ubuntu", "vercel");
     pub fn get(name: &str) -> Option<&'static str> { raw(name) }
 }
 
@@ -81,6 +81,10 @@ pub fn repo_logo(remote: &str) -> (&'static str, &'static str) {
     if remote.contains("github.com") { ("github", "GitHub") } else { ("git", "Git") }
 }
 
+pub fn db_logo(kind: &str) -> &'static str {
+    match kind { "PostgreSQL" => "postgresql", "MySQL" => "mysql", "Redis" => "redis", "MongoDB" => "mongodb", _ => "" }
+}
+
 pub fn provider_logo(p: &str) -> Option<&'static str> {
     match p {
         "Cloudflare" => Some("cloudflare"), "Vercel" => Some("vercel"), "Netlify" => Some("netlify"), "Fastly" => Some("fastly"),
@@ -91,5 +95,5 @@ pub fn provider_logo(p: &str) -> Option<&'static str> {
 
 /// Icon for where a lock was found.
 pub fn place_icon(kind: &str) -> &'static str {
-    match kind { "Outside" => "globe", "Image" => "container", "Config" => "file-code-2", "Repo" => "folder-git-2", _ => "code" }
+    match kind { "Outside" => "globe", "Image" => "container", "Config" => "file-code-2", "Repo" => "folder-git-2", "Database" => "database", _ => "code" }
 }

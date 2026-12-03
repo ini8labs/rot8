@@ -16,6 +16,15 @@ pub fn this_year() -> i32 {
 pub fn endpoint_findings(eps: &[Endpoint]) -> Vec<Finding> {
     eps.iter().filter(|e| e.error.is_none() || e.protocol == "Legacy TLS").map(|e| {
         let ssh = e.protocol == "SSH";
+        if !e.db.is_empty() {
+            return Finding {
+                key: format!("ep:{}:{}", e.host, e.port), title: e.host.clone(), what: format!("{} · port {}", e.db, e.port),
+                algorithm: if e.plaintext { "no TLS".into() } else { e.kx.clone() },
+                place: Place { kind: "Database".into(), path: format!("{}:{}", e.host, e.port), how: format!("{} TLS check", e.db) },
+                internet_facing: false, class: Class::DbEndpoint { kind: e.db.clone(), tls: !e.plaintext, pq: e.pq },
+                extra: e.cert.as_ref().map(|c| format!("Certificate {} · {} · valid to {}", c.key, c.issuer, c.not_after)),
+            };
+        }
         Finding {
             key: format!("ep:{}:{}", e.host, e.port),
             title: e.host.clone(),
@@ -72,6 +81,30 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
                     hits.push(hit("R11", "The image's TLS library cannot offer hybrid post-quantum key exchange", summary.clone(), "Sets: Next"));
                     (prio, fix, action) = (Prio::Next, "Upgrade".into(), "Move to a base image with OpenSSL 3.5 or later (or a runtime that bundles it)".into());
                 }
+            }
+            Class::DbEndpoint { kind, tls, pq } => {
+                if !*tls {
+                    hits.push(hit("D1", "Database accepts connections without TLS", format!("{kind} answered in plaintext"), "Sets: Rotate now"));
+                    let how = match kind.as_str() {
+                        "PostgreSQL" => "Turn on TLS (ssl = on) and require it with hostssl lines in pg_hba.conf",
+                        "MySQL" => "Turn on TLS and set require_secure_transport = ON",
+                        "Redis" => "Serve TLS on tls-port and close the plaintext port",
+                        _ => "Set net.tls.mode: requireTLS",
+                    };
+                    (prio, fix, action) = (Prio::Now, "Config change".into(), how.to_string());
+                } else if *pq {
+                    hits.push(hit("R9", "Hybrid post-quantum key exchange already on", format!("{kind} accepted X25519MLKEM768"), "Sets: Safe"));
+                    (prio, fix, action) = (Prio::Safe, "—".into(), "Post-quantum key exchange on".into());
+                } else {
+                    hits.push(hit("D2", "Database TLS without post-quantum key exchange", format!("{kind} offers {}", lead.algorithm), "Sets: Next"));
+                    (prio, fix, action) = (Prio::Next, "Upgrade".into(), "Run the database on OpenSSL 3.5 or later and allow X25519MLKEM768 in its TLS groups".into());
+                }
+            }
+            Class::DbConn { kind } => {
+                hits.push(hit("D3", "Database connection string without TLS", format!("{kind} connection that does not require TLS"), "Sets: Next"));
+                (prio, fix, action) = (Prio::Next, "Config change".into(), match kind.as_str() {
+                    "PostgreSQL" => "Add sslmode=verify-full to the connection string", "MySQL" => "Add ssl-mode=VERIFY_IDENTITY (or tls=true)",
+                    "Redis" => "Use rediss:// (TLS) instead of redis://", _ => "Add tls=true to the connection string" }.into());
             }
             Class::VendorService { provider } => {
                 hits.push(hit("R8", "Service run by a vendor", format!("{} is handled by {provider}", lead.what), "Sets: Vendor"));

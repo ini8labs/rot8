@@ -86,9 +86,11 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
                 let ty = c.pointer("/cryptoProperties/relatedCryptoMaterialProperties/type").and_then(|v| v.as_str()).unwrap_or("");
                 if (ty == "private-key" || ty == "secret-key") && !loc(c).ends_with(".pyc") {
                     let l = loc(c);
+                    let file = l.rsplit('/').next().unwrap_or(&l).to_string();
+                    let snakeoil = file.contains("snakeoil");
                     out.push(Finding {
-                        key: format!("key:{}", place(c).path), title: l.rsplit('/').next().unwrap_or(&l).to_string(),
-                        what: if ty == "private-key" { "Private key".into() } else { "Secret key".into() },
+                        key: if kind == "image" { format!("key:{target}:{file}") } else { format!("key:{}", place(c).path) }, title: l.rsplit('/').next().unwrap_or(&l).to_string(),
+                        what: if snakeoil { "Default key from the image's OS package: the same key in every container".into() } else if ty == "private-key" { "Private key".into() } else { "Secret key".into() },
                         algorithm: c.get("name").and_then(|n| n.as_str()).unwrap_or("key").to_string(), place: place(c), internet_facing: false,
                         class: Class::PrivateKey, extra: None,
                     });

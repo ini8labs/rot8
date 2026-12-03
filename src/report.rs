@@ -94,6 +94,7 @@ pub fn scanned_table_with(r: &Report, logos: bool) -> String {
         let base = t.trim_end_matches('/').rsplit('/').next().unwrap_or(&t).to_string();
         let locks = r.locks.iter().filter(|l| l.priority != Prio::Safe && l.places.iter().any(|p| match kind {
             "Outside" => p.kind == "Outside",
+            "Databases" => p.kind == "Database",
             "Image" => p.path.starts_with(&format!("{t} ·")),
             _ => p.path.starts_with(&format!("{base}/")) || p.path.starts_with(&format!("{base}:")),
         })).count();
@@ -104,11 +105,12 @@ pub fn scanned_table_with(r: &Report, logos: bool) -> String {
                 if e.left_out > 0 { format!(" · {} public root CAs left out", e.left_out) } else { String::new() })
         }).collect::<String>();
         let detail = runs.iter().filter(|e| !e.detail.is_empty()).map(|e| format!("<div>{}</div>", esc(&e.detail))).collect::<String>();
-        let label = match kind { "Outside" => "Domain", "Image" => "Image", _ => "Repository" };
+        let label = match kind { "Outside" => "Domain", "Image" => "Image", "Databases" => "Databases", _ => "Repository" };
         let remote = runs.iter().find(|e| e.detail.starts_with("Hosted at ")).map(|e| e.detail.clone()).unwrap_or_default();
         let os = runs.iter().find(|e| e.name.starts_with("rot8 image")).map(|e| e.detail.clone()).unwrap_or_default();
         let mark = match (kind, logos) {
             ("Outside", _) => format!("<span class=\"lgbox\">{}</span>", crate::ui::icon("globe", 18, "#2563eb")),
+            ("Databases", _) => format!("<span class=\"lgbox\">{}</span>", crate::ui::icon("database", 18, "#4169E1")),
             ("Image", true) => { let (l, a) = crate::ui::image_logo(&t); format!("<span class=\"lgbox\">{}</span>{}", crate::ui::brand(l, 20, a),
                 crate::ui::os_logo(&os).map(|(o, oa)| format!("<span class=\"lgbox\" title=\"{oa}\">{}</span>", crate::ui::brand(o, 18, oa))).unwrap_or_default()) }
             ("Image", false) => format!("<span class=\"lgbox\">{}</span>", crate::ui::icon("container", 18, "#2496ED")),

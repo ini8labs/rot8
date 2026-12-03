@@ -59,6 +59,70 @@ fn key_kind(label: &str, der: &[u8]) -> String {
     }
 }
 
+/// Database connection strings: scheme://user:pass@host:port/db?params. Credentials are never kept.
+fn db_conns(text: &str) -> Vec<(String, String, bool, usize)> {
+    let re = Regex::new(r#"\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://([^\s'"`<>]+)"#).unwrap();
+    let mut out = vec![];
+    for (ln, l) in text.lines().enumerate() {
+        for c in re.captures_iter(l) {
+            let scheme = c[1].to_lowercase();
+            let rest = c[2].to_string();
+            let hostpart = rest.rsplit_once('@').map(|(_, h)| h.to_string()).unwrap_or(rest.clone());
+            let host = hostpart.split(['/', '?']).next().unwrap_or("").to_string();
+            let h = host.split(':').next().unwrap_or("").to_lowercase();
+            if h.is_empty() || h == "localhost" || h.starts_with("127.") || h == "0.0.0.0" || h.contains('$') || h.contains('{') || h == "host" || h == "hostname" { continue; }
+            let q = rest.to_lowercase();
+            let (kind, tls) = match scheme.as_str() {
+                "postgres" | "postgresql" => ("PostgreSQL", q.contains("sslmode=require") || q.contains("sslmode=verify")),
+                "mysql" | "mariadb" => ("MySQL", q.contains("ssl-mode=required") || q.contains("ssl-mode=verify") || q.contains("tls=true") || q.contains("sslmode=require")),
+                "rediss" => ("Redis", true),
+                "redis" => ("Redis", false),
+                _ => ("MongoDB", scheme.contains("+srv") || q.contains("tls=true") || q.contains("ssl=true")),
+            };
+            out.push((kind.to_string(), format!("{scheme}://{host}"), tls, ln + 1));
+        }
+    }
+    out
+}
+
+/// Container images a repository uses: Dockerfile FROM lines, compose and Kubernetes `image:` fields.
+pub fn referenced_images(root: &Path) -> Vec<String> {
+    let from = Regex::new(r"(?im)^\s*FROM\s+(?:--platform=\S+\s+)?([^\s]+)").unwrap();
+    let image = Regex::new(r#"(?m)^\s*-?\s*image:\s*["']?([^"'\s]+)"#).unwrap();
+    let mut out: Vec<String> = vec![];
+    let walker = WalkDir::new(root).into_iter().filter_entry(|e| !(e.file_type().is_dir() && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())));
+    for e in walker.flatten() {
+        if !e.file_type().is_file() { continue; }
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        let is_docker = name.starts_with("dockerfile") || name.ends_with(".dockerfile");
+        let is_yaml = name.ends_with(".yaml") || name.ends_with(".yml");
+        if !(is_docker || is_yaml) { continue; }
+        let Ok(t) = std::fs::read_to_string(e.path()) else { continue };
+        let re = if is_docker { &from } else { &image };
+        for c in re.captures_iter(&t) {
+            let i = c[1].to_string();
+            if i.contains('$') || i.contains('{') || i.eq_ignore_ascii_case("scratch") || i.contains(" as ") || !i.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false) { continue; }
+            if !out.contains(&i) { out.push(i); }
+        }
+    }
+    out
+}
+
+/// Database images among them (PostgreSQL, MySQL/MariaDB, Redis/Valkey, MongoDB…).
+pub fn db_kind_of_image(image: &str) -> Option<&'static str> {
+    let n = image.rsplit('/').next().unwrap_or(image).split([':', '@']).next().unwrap_or("").to_lowercase();
+    match n.as_str() {
+        x if x.starts_with("postgres") || x.starts_with("timescale") || x.starts_with("pgvector") => Some("PostgreSQL"),
+        x if x.starts_with("mysql") || x.starts_with("mariadb") || x.starts_with("percona") => Some("MySQL"),
+        x if x.starts_with("redis") || x.starts_with("valkey") || x.starts_with("keydb") => Some("Redis"),
+        x if x.starts_with("mongo") => Some("MongoDB"),
+        x if x.starts_with("elasticsearch") || x.starts_with("opensearch") => Some("Elasticsearch"),
+        x if x.starts_with("cassandra") || x.starts_with("scylla") => Some("Cassandra"),
+        x if x.starts_with("clickhouse") => Some("ClickHouse"),
+        _ => None,
+    }
+}
+
 pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
     let pats = patterns();
     let mut out = vec![];
@@ -127,6 +191,20 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
             });
         }
 
+        // database connection strings in code, config and env files
+        if CODE_EXT.contains(&ext.as_str()) || ["yaml", "yml", "json", "toml", "ini", "properties", "conf", "env", "cfg", "tf"].contains(&ext.as_str()) || name.starts_with(".env") {
+            if text.contains("://") {
+                for (dbk, shown, tls, ln) in db_conns(&text) {
+                    if tls { continue; }
+                    out.push(Finding {
+                        key: format!("dbconn:{}:{shown}", path.display()), title: shown.clone(), what: format!("{dbk} connection string without TLS"),
+                        algorithm: "no TLS required".into(), place: place("Config", root, path, Some(ln), "Connection string"), internet_facing: false,
+                        class: Class::DbConn { kind: dbk }, extra: None,
+                    });
+                }
+            }
+        }
+
         // source code
         if CODE_EXT.contains(&ext.as_str()) {
             for (i, l) in text.lines().enumerate() {
@@ -149,4 +227,23 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
 fn sha2_short(b: &[u8]) -> Vec<u8> {
     use sha2::Digest;
     sha2::Sha256::digest(b)[..8].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finds_database_connections_without_tls() {
+        let t = "A=postgres://u:p@orders.internal:5432/o?sslmode=disable\nB=postgres://u:p@r.internal/x?sslmode=verify-full\nC=redis://cache.internal:6379\nD=rediss://cache.internal:6380\nE=postgres://localhost/dev";
+        let v = super::db_conns(t);
+        let no_tls: Vec<_> = v.iter().filter(|x| !x.2).map(|x| x.1.clone()).collect();
+        assert_eq!(no_tls, vec!["postgres://orders.internal:5432".to_string(), "redis://cache.internal:6379".to_string()]);
+        assert!(v.iter().all(|x| !x.1.contains("u:p")), "credentials are never kept");
+    }
+
+    #[test]
+    fn recognises_database_images() {
+        assert_eq!(super::db_kind_of_image("postgres:16"), Some("PostgreSQL"));
+        assert_eq!(super::db_kind_of_image("bitnami/redis:7.2"), Some("Redis"));
+        assert_eq!(super::db_kind_of_image("nginx:1.27"), None);
+    }
 }

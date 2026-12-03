@@ -14,6 +14,12 @@ use std::sync::{Arc, Mutex};
 pub type Db = Arc<Mutex<Connection>>;
 
 pub fn open(path: &str) -> anyhow::Result<Db> {
+    let db = open_raw(path)?;
+    crate::auth::migrate(&db)?;
+    Ok(db)
+}
+
+fn open_raw(path: &str) -> anyhow::Result<Db> {
     let c = Connection::open(path)?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS workspaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL, upload_key TEXT UNIQUE NOT NULL, view TEXT UNIQUE NOT NULL, created TEXT NOT NULL);
@@ -36,6 +42,8 @@ pub struct Ws {
 /// The workspace an upload key belongs to: (id, view token).
 pub fn auth_ws(db: &Db, headers: &HeaderMap) -> Option<(i64, String)> {
     let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "))?.to_string();
+    if key.is_empty() { return None; }
+    if let Some(r) = crate::auth::ws_for_key(db, &key) { return Some(r); }
     db.lock().unwrap().query_row("SELECT id, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten()
 }
 
@@ -43,6 +51,12 @@ pub fn auth_ws(db: &Db, headers: &HeaderMap) -> Option<(i64, String)> {
 pub fn page_shell(db: &Db, ws: &Ws, active: &str, body: &str) -> Html<String> {
     let s = scans(db, ws.id);
     shell(ws, active, s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), body)
+}
+
+/// The workspace behind a view token, only if the signed-in user is a member of it.
+pub fn ws_for(db: &Db, view: &str, user: &crate::auth::User) -> Option<Ws> {
+    db.lock().unwrap().query_row("SELECT w.id, w.name, w.view FROM workspaces w JOIN members m ON m.ws = w.id WHERE w.view = ?1 AND m.user_id = ?2",
+        params![view, user.id], |r| Ok(Ws { id: r.get(0)?, name: r.get(1)?, view: r.get(2)? })).optional().ok().flatten()
 }
 
 pub fn ws_by_view(db: &Db, view: &str) -> Option<Ws> {
@@ -93,18 +107,19 @@ fn page(title: &str, body: &str) -> Html<String> {
 fn shell(ws: &Ws, active: &str, nlocks: usize, nscans: usize, body: &str) -> Html<String> {
     let v = &ws.view;
     let item = |name: &str, href: String, count: Option<usize>| {
-        let ic = match name { "Overview" => "layout-dashboard", "Locks" => "lock", "Decision model" => "scale", "Scans" => "history", _ => "upload" };
+        let ic = match name { "Overview" => "layout-dashboard", "Locks" => "lock", "Decision model" => "scale", "Scans" => "history", "Agents" => "server", _ => "plus" };
         let on = name == active;
         format!("<a class=\"{}\" href=\"{href}\">{}{name}{}</a>", if on { "on" } else { "" }, crate::ui::icon(ic, 17, if on { "#2563eb" } else { "#606781" }),
             count.map(|c| format!("<em>{c}</em>")).unwrap_or_default())
     };
     let nav = [item("Overview", format!("/app/w/{v}"), None), item("Locks", format!("/app/w/{v}/locks"), Some(nlocks)),
                item("Decision model", format!("/app/w/{v}/rules"), None), item("Scans", format!("/app/w/{v}/scans"), Some(nscans)),
-               item("Upload a scan", format!("/app/w/{v}/upload"), None)].concat();
+               item("Agents", format!("/app/w/{v}/agents"), None), item("Get started", format!("/app/w/{v}/start"), None)].concat();
     let initial = ws.name.chars().next().unwrap_or('W').to_ascii_uppercase();
     page(&ws.name, &format!(r#"<div class="app"><aside class="side"><a href="/app/w/{v}" aria-label="Rot8" style="padding:0 10px">{logo}</a>
 <div class="ws"><i>{initial}</i><div><b>{name}</b><span>Workspace</span></div><span style="margin-left:auto">{chev}</span></div><nav class="nav">{nav}</nav>
-<div class="help"><img src="/assets/brands/ini8.svg" alt="INI8 Labs" style="height:15px;display:block;margin-bottom:12px"><b>Need a hand rotating?</b>INI8 Labs engineers can work through the plan with your team.<br><a href="/#review" style="font-weight:600">Book a readiness review →</a></div></aside>
+<div class="help"><img src="/assets/brands/ini8.svg" alt="INI8 Labs" style="height:15px;display:block;margin-bottom:12px"><b>Need a hand rotating?</b>INI8 Labs engineers can work through the plan with your team.<br><a href="/#review" style="font-weight:600">Book a readiness review →</a></div>
+<form method="post" action="/signout" style="padding:0 10px"><button type="submit" style="border:0;background:none;padding:0;font:500 13px Inter,sans-serif;color:var(--muted);cursor:pointer">Sign out</button></form></aside>
 <main class="main"><div class="inner">{body}</div></main></div>"#, logo = logo(24), name = esc(&ws.name), chev = crate::ui::icon("chevron-down", 15, "#606781")))
 }
 
@@ -149,25 +164,21 @@ fn short_date(at: &str) -> String {
 }
 
 // ------------------------------------------------------------------ handlers
-pub async fn home() -> Html<String> {
-    page("Dashboard", &format!(r#"<main class="wrap" style="max-width:720px;padding-top:80px">{}<h1 style="margin-top:36px">Your Rot8 dashboard</h1>
-<p class="lead" style="max-width:600px">Keep every scan in one place: the overview, every lock and its rules, and your progress between scans. Uploads are opt-in and carry the inventory only: algorithms, key sizes, hostnames and file paths, never keys or code.</p>
-<form method="post" action="/app/new" class="field"><label style="position:absolute;width:1px;height:1px;overflow:hidden">Workspace name</label>
-<input name="name" placeholder="Your company or team" required maxlength="60"><button type="submit">Create workspace</button></form></main>"#, logo(30)))
-}
-
 #[derive(Deserialize)]
 pub struct NewWs {
     name: String,
 }
 
-pub async fn create(State(db): State<Db>, Form(f): Form<NewWs>) -> Response {
+pub async fn create(State(db): State<Db>, user: crate::auth::User, Form(f): Form<NewWs>) -> Response {
     let name: String = f.name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
     if name.is_empty() { return Redirect::to("/app").into_response(); }
     let (key, view) = (format!("r8k_{}", token()), token());
-    db.lock().unwrap().execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", params![name, key, view, crate::now_string()]).ok();
-    // the upload key is shown once, on this redirect target
-    Redirect::to(&format!("/app/w/{view}/upload?key={key}")).into_response()
+    let c = db.lock().unwrap();
+    c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", params![name, key, view, crate::now_string()]).ok();
+    let id = c.last_insert_rowid();
+    c.execute("INSERT INTO members (ws, user_id, role) VALUES (?1, ?2, 'owner')", params![id, user.id]).ok();
+    drop(c);
+    Redirect::to(&format!("/app/w/{view}/start")).into_response()
 }
 
 #[derive(Deserialize)]
@@ -175,30 +186,13 @@ pub struct KeyQ {
     key: Option<String>,
 }
 
-pub async fn upload_page(State(db): State<Db>, Path(view): Path<String>, Query(q): Query<KeyQ>, headers: HeaderMap) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
-    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("localhost:8088");
-    let s = scans(&db, ws.id);
-    let key = q.key.filter(|k| k.starts_with("r8k_")).unwrap_or_else(|| "YOUR_UPLOAD_KEY".into());
-    let shown = key != "YOUR_UPLOAD_KEY";
-    let body = format!(r#"<div class="ph"><div><div class="kicker">Upload a scan</div><h1>Send a scan to {name}</h1></div></div>
-<p class="leadx">Run the scanner where your code and network are. It shows what it will send and asks before uploading.</p>
-<div class="c" style="margin-top:26px"><h2>1 · Run the scan and upload</h2>
-<p class="muted" style="font-size:14px;margin:8px 0 14px">Add <span class="mono">--upload</span> and your workspace key to any <span class="mono">rot8 scan</span> or <span class="mono">rot8 check</span>.</p>
-<div class="code">rot8 scan --domain yourcompany.com --repos ./code \
-     --upload http://{host} --key {key}</div>
-{note}</div>
-<div class="c" style="margin-top:20px"><h2>2 · What leaves your machine</h2><p style="font-size:14px;line-height:1.6;color:var(--body);margin:10px 0 0">The inventory only: algorithms, key sizes, hostnames, file paths, priorities and the rules that fired. Never keys, never source code: code snippets are removed before upload.</p></div>
-<div class="c" style="margin-top:20px"><h2>3 · Open your dashboard</h2><p style="font-size:14px;color:var(--body);margin:10px 0 0">Bookmark this link; it is the key to view this workspace: <a class="mono" href="/app/w/{view}">http://{host}/app/w/{view}</a></p></div>"#,
-        name = esc(&ws.name), host = esc(host), key = esc(&key), view = esc(&view),
-        note = if shown { "<p style=\"font-size:13px;color:#b54708;margin:12px 0 0\">Copy this key now: it is shown only once.</p>" } else { "" });
-    shell(&ws, "Upload a scan", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
+pub async fn upload_page(Path(view): Path<String>) -> Response {
+    Redirect::to(&format!("/app/w/{view}/start")).into_response()
 }
 
 /// GET /api/workspace with the upload key: confirms the key and names the workspace (used by `rot8 connect`).
 pub async fn whoami(State(db): State<Db>, headers: HeaderMap) -> Response {
-    let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("").to_string();
-    let found: Option<(String, String)> = db.lock().unwrap().query_row("SELECT name, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten();
+    let found: Option<(String, String)> = auth_ws(&db, &headers).and_then(|(id, view)| db.lock().unwrap().query_row("SELECT name FROM workspaces WHERE id = ?1", params![id], |x| x.get::<_, String>(0)).ok().map(|n| (n, view)));
     match found {
         Some((name, view)) => Json(serde_json::json!({"name": name, "dashboard": format!("/app/w/{view}")})).into_response(),
         None => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unknown upload key"}))).into_response(),
@@ -206,8 +200,7 @@ pub async fn whoami(State(db): State<Db>, headers: HeaderMap) -> Response {
 }
 
 pub async fn upload(State(db): State<Db>, State(live): State<crate::live::Live>, headers: HeaderMap, Json(mut r): Json<Report>) -> Response {
-    let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("").to_string();
-    let found: Option<(i64, String)> = db.lock().unwrap().query_row("SELECT id, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten();
+    let found: Option<(i64, String)> = auth_ws(&db, &headers);
     let Some((ws, view)) = found else { return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unknown upload key"}))).into_response() };
     for l in r.locks.iter_mut() { if l.id.starts_with("code:") { l.extra = None; } }
     let c = &r.counts;
@@ -227,8 +220,8 @@ fn empty(ws: &Ws, active: &str) -> Response {
     shell(ws, active, 0, 0, &format!(r#"<h1>{}</h1><p class="leadx">No scans yet. Upload your first scan and this page fills in.</p><p><a class="btn dark" href="/app/w/{}/upload">How to upload a scan</a></p>"#, esc(&ws.name), ws.view)).into_response()
 }
 
-pub async fn overview(State(db): State<Db>, State(live): State<crate::live::Live>, Path(view): Path<String>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn overview(State(db): State<Db>, user: crate::auth::User, State(live): State<crate::live::Live>, Path(view): Path<String>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let banner = crate::live::running(&live, ws.id).map(|(id, t)| format!(
         "<a href=\"/app/w/{view}/live/{id}\" style=\"display:flex;align-items:center;gap:10px;margin:0 0 18px;padding:12px 16px;border-radius:12px;background:#eef4ff;color:#1d4ed8;font-weight:600;font-size:14px\"><span style=\"width:9px;height:9px;border-radius:50%;background:#2563eb\"></span>A scan of {} is running now. Watch it live →</a>", esc(&t))).unwrap_or_default();
     let s = scans(&db, ws.id);
@@ -281,8 +274,8 @@ pub struct PQ {
     p: Option<String>,
 }
 
-pub async fn locks(State(db): State<Db>, Path(view): Path<String>, Query(q): Query<PQ>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn locks(State(db): State<Db>, user: crate::auth::User, Path(view): Path<String>, Query(q): Query<PQ>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
     let Some((_, at, _, _, r)) = s.first() else { return empty(&ws, "Locks") };
     let want = q.p.unwrap_or_default();
@@ -302,8 +295,8 @@ pub async fn locks(State(db): State<Db>, Path(view): Path<String>, Query(q): Que
     shell(&ws, "Locks", r.locks.len(), s.len(), &body).into_response()
 }
 
-pub async fn lock(State(db): State<Db>, Path((view, idx)): Path<(String, usize)>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn lock(State(db): State<Db>, user: crate::auth::User, Path((view, idx)): Path<(String, usize)>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
     let Some(l) = s.first().and_then(|x| x.4.locks.get(idx)).cloned() else { return (StatusCode::NOT_FOUND, "No such lock").into_response() };
     let back = format!("/app/w/{}/locks", ws.view);
@@ -311,8 +304,8 @@ pub async fn lock(State(db): State<Db>, Path((view, idx)): Path<(String, usize)>
 }
 
 /// A lock from a specific scan.
-pub async fn scan_lock(State(db): State<Db>, Path((view, sid, idx)): Path<(String, i64, usize)>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn scan_lock(State(db): State<Db>, user: crate::auth::User, Path((view, sid, idx)): Path<(String, i64, usize)>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
     let Some(l) = s.iter().find(|x| x.0 == sid).and_then(|x| x.4.locks.get(idx)).cloned() else { return (StatusCode::NOT_FOUND, "No such lock").into_response() };
     let back = format!("/app/w/{}/scan/{sid}", ws.view);
@@ -341,8 +334,8 @@ fn lock_page(ws: &Ws, l: &Lock, back: &str, back_label: &str, nlocks: usize, nsc
     shell(ws, if back_label == "Locks" { "Locks" } else { "Scans" }, nlocks, nscans, &body).into_response()
 }
 
-pub async fn rules(State(db): State<Db>, Path(view): Path<String>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn rules(State(db): State<Db>, user: crate::auth::User, Path(view): Path<String>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
     let fired = |id: &str| s.first().map(|x| x.4.locks.iter().filter(|l| l.hits.iter().any(|h| h.rule == id)).count()).unwrap_or(0);
     let table = [("R1", "Internet-facing key exchange without hybrid post-quantum, data secret past 2030", "Rotate now"),
@@ -361,8 +354,8 @@ pub async fn rules(State(db): State<Db>, Path(view): Path<String>) -> Response {
     shell(&ws, "Decision model", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
 }
 
-pub async fn scan_list(State(db): State<Db>, State(live): State<crate::live::Live>, Path(view): Path<String>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn scan_list(State(db): State<Db>, user: crate::auth::User, State(live): State<crate::live::Live>, Path(view): Path<String>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
     let v = &ws.view;
     let running = crate::live::running(&live, ws.id).map(|(id, t)| format!(
@@ -388,8 +381,8 @@ pub async fn scan_list(State(db): State<Db>, State(live): State<crate::live::Liv
 }
 
 /// One scan: its score, everything it looked at, and every lock, as it was at the time.
-pub async fn scan_page(State(db): State<Db>, Path((view, sid)): Path<(String, i64)>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn scan_page(State(db): State<Db>, user: crate::auth::User, Path((view, sid)): Path<(String, i64)>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
     let Some((_, at, target, _, r)) = s.iter().find(|x| x.0 == sid) else { return (StatusCode::NOT_FOUND, "No such scan").into_response() };
     let v = &ws.view;
@@ -411,24 +404,24 @@ pub async fn scan_page(State(db): State<Db>, Path((view, sid)): Path<(String, i6
     shell(&ws, "Scans", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
 }
 
-pub async fn scan_report(State(db): State<Db>, Path((view, sid)): Path<(String, i64)>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn scan_report(State(db): State<Db>, user: crate::auth::User, Path((view, sid)): Path<(String, i64)>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     match scans(&db, ws.id).into_iter().find(|x| x.0 == sid) {
         Some((_, _, _, _, r)) => Html(crate::report::html(&r, false)).into_response(),
         None => (StatusCode::NOT_FOUND, "No such scan").into_response(),
     }
 }
 
-pub async fn scan_cbom(State(db): State<Db>, Path((view, sid)): Path<(String, i64)>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn scan_cbom(State(db): State<Db>, user: crate::auth::User, Path((view, sid)): Path<(String, i64)>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     match scans(&db, ws.id).into_iter().find(|x| x.0 == sid) {
         Some((_, _, _, _, r)) => ([("content-disposition", "attachment; filename=\"rot8-cbom.json\"")], Json(crate::report::cbom(&r))).into_response(),
         None => (StatusCode::NOT_FOUND, "No such scan").into_response(),
     }
 }
 
-pub async fn cbom(State(db): State<Db>, Path(view): Path<String>) -> Response {
-    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+pub async fn cbom(State(db): State<Db>, user: crate::auth::User, Path(view): Path<String>) -> Response {
+    let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     match scans(&db, ws.id).first() {
         Some((_, _, _, _, r)) => ([("content-disposition", "attachment; filename=\"rot8-cbom.json\"")], Json(crate::report::cbom(r))).into_response(),
         None => (StatusCode::NOT_FOUND, "No scans yet").into_response(),

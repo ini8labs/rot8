@@ -24,6 +24,9 @@ worst case, and marks the result as assumed.
 | R8 | Run by a platform or vendor (SaaS, managed hosting, hosted email) | Vendor · ask them |
 | R9 | Hybrid post-quantum key exchange already on, or a post-quantum certificate | Safe |
 | R10 | TLS 1.2 or older, or RSA key transport | One level up · upgrade |
+| D1 | A database accepts connections without TLS | Rotate now · config change |
+| D2 | A database offers TLS but not hybrid post-quantum key exchange | Next · upgrade |
+| D3 | A connection string does not require TLS (`sslmode=disable`, `redis://`) | Next · config change |
 | R11 | A container image's TLS library cannot offer hybrid post-quantum key exchange (OpenSSL older than 3.5, or Node 17-20's bundled OpenSSL 3.0) | Next · upgrade the base image |
 | M1 | Records the data lifetime used for the core rule | Raises or keeps |
 | F2 | The fix is a config change Rot8 found in your repository | Quick win |
