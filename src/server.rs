@@ -13,10 +13,20 @@ use tokio::sync::Semaphore;
 
 const INDEX: &str = include_str!("../site/index.html");
 
+/// Finished checks by domain, with when they ran.
+type Cache = Arc<Mutex<HashMap<String, (Instant, Arc<crate::model::Report>)>>>;
+
+/// How long a finished check is served from the cache.
+const CACHE_TTL: Duration = Duration::from_secs(600);
+
 #[derive(Clone)]
 struct App {
     sem: Arc<Semaphore>,
-    cache: Arc<Mutex<HashMap<String, (Instant, Arc<crate::model::Report>)>>>,
+    cache: Cache,
+}
+
+impl App {
+    fn new() -> Self { App { sem: Arc::new(Semaphore::new(2)), cache: Arc::new(Mutex::new(HashMap::new())) } }
 }
 
 #[derive(Deserialize)]
@@ -34,7 +44,12 @@ a{{color:#8ea2d8}}ol{{text-align:left;display:inline-block;line-height:1.9;font-
 }
 
 async fn check(Query(q): Query<Q>) -> Html<String> {
-    let d = discover::clean(q.domain.as_deref().unwrap_or(""));
+    check_page(q.domain.as_deref().unwrap_or(""))
+}
+
+/// The /check page for what the visitor typed: an error page, or a page that fetches the report.
+fn check_page(input: &str) -> Html<String> {
+    let d = discover::clean(input);
     if !discover::valid_domain(&d) {
         return page("Rot8", &format!("<div style=\"display:flex;justify-content:center\">{}</div><h1>That doesn't look like a domain</h1><p>Try something like <b>yourcompany.com</b>.</p><p><a href=\"/\">Back</a></p>", report::logo(28).replace("#0a1033", "#ffffff")));
     }
@@ -46,9 +61,14 @@ async fn check(Query(q): Query<Q>) -> Html<String> {
         logo = report::logo(30).replace("#0a1033", "#ffffff"), js = serde_json::to_string(&d).unwrap()))
 }
 
+/// Whether a check that finished at `at` is still served from the cache at `now`.
+fn fresh(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < CACHE_TTL
+}
+
 async fn run_check(app: &App, d: &str) -> anyhow::Result<Arc<crate::model::Report>> {
     if let Some((t, r)) = app.cache.lock().unwrap().get(d)
-        && t.elapsed() < Duration::from_secs(600) { return Ok(r.clone()); }
+        && fresh(*t, Instant::now()) { return Ok(r.clone()); }
     let _permit = app.sem.acquire().await?;
     let (eps, f, run, notes) = outside(d, &[], &[], true, 60).await;
     let r = Arc::new(build_report(d, "check", eps, f, vec![run], notes, None));
@@ -82,9 +102,13 @@ pub fn state(data: &str) -> anyhow::Result<crate::live::DashState> {
 /// The whole web app (website, domain check, dashboard, accounts, agent API) for a given state.
 /// `run` serves it; tests drive it in memory with `tower::ServiceExt::oneshot`.
 pub fn router(state: crate::live::DashState) -> Router {
+    router_with(state, App::new())
+}
+
+/// The router with a given check state (tests seed its cache).
+fn router_with(state: crate::live::DashState, app: App) -> Router {
     use crate::dash;
     use axum::routing::post;
-    let app = App { sem: Arc::new(Semaphore::new(2)), cache: Arc::new(Mutex::new(HashMap::new())) };
     let dashboard = Router::new()
         .route("/app", get(crate::onboard::home))
         .route("/signin", get(crate::auth::signin))
