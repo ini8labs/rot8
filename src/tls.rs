@@ -50,46 +50,87 @@ pub enum Prelude { None, Postgres, Mysql }
 /// Marker in errors when the server answered but has TLS switched off.
 pub const NO_TLS: &str = "TLS is not enabled";
 
-async fn prelude(s: &mut TcpStream, p: Prelude) -> anyhow::Result<()> {
+/// How long each step may wait. Scans use `WAIT`; tests pass shorter limits.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Wait {
+    /// the first connect that checks anything listens on the port
+    reach: Duration,
+    /// the connect before each handshake
+    connect: Duration,
+    /// each read of a database's answer before TLS starts
+    reply: Duration,
+    /// the TLS handshake itself
+    handshake: Duration,
+}
+
+const WAIT: Wait = Wait { reach: Duration::from_secs(4), connect: Duration::from_secs(6), reply: Duration::from_secs(5), handshake: Duration::from_secs(8) };
+
+/// PostgreSQL SSLRequest: length 8, then the request code 80877103.
+const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+/// MySQL capability flag: the server can switch to TLS.
+const CLIENT_SSL: u16 = 0x0800;
+
+async fn prelude(s: &mut TcpStream, p: Prelude, wait: Duration) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     match p {
         Prelude::None => Ok(()),
         Prelude::Postgres => {
-            s.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]).await?;
+            s.write_all(&PG_SSL_REQUEST).await?;
             let mut b = [0u8; 1];
-            timeout(Duration::from_secs(5), s.read_exact(&mut b)).await??;
-            anyhow::ensure!(b[0] == b'S', "{NO_TLS}");
-            Ok(())
+            timeout(wait, s.read_exact(&mut b)).await??;
+            postgres_answer(b[0])
         }
         Prelude::Mysql => {
             let mut h = [0u8; 4];
-            timeout(Duration::from_secs(5), s.read_exact(&mut h)).await??;
-            let n = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
-            anyhow::ensure!(n > 0 && n < 65536, "not a MySQL server");
-            let mut g = vec![0u8; n];
-            timeout(Duration::from_secs(5), s.read_exact(&mut g)).await??;
-            anyhow::ensure!(g[0] != 0xff, "the server refused the connection");
-            // protocol version, server version (NUL-terminated), connection id (4), auth data (8), filler (1), capabilities (2)
-            let i = 1 + g[1..].iter().position(|b| *b == 0).ok_or_else(|| anyhow::anyhow!("not a MySQL server"))? + 1 + 4 + 8 + 1;
-            anyhow::ensure!(g.len() >= i + 2, "not a MySQL server");
-            let caps = u16::from_le_bytes([g[i], g[i + 1]]);
-            anyhow::ensure!(caps & 0x0800 != 0, "{NO_TLS}");
-            let mut req = vec![32, 0, 0, h[3].wrapping_add(1)];
-            req.extend_from_slice(&(0x0800u32 | 0x0200 | 0x8000 | 0x0008_0000).to_le_bytes());
-            req.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
-            req.push(0x2d);
-            req.extend_from_slice(&[0u8; 23]);
-            s.write_all(&req).await?;
+            timeout(wait, s.read_exact(&mut h)).await??;
+            let mut g = vec![0u8; mysql_len(h)?];
+            timeout(wait, s.read_exact(&mut g)).await??;
+            s.write_all(&mysql_ssl_request(h, &g)?).await?;
             Ok(())
         }
     }
 }
 
-async fn handshake(host: &str, port: u16, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion]) -> anyhow::Result<Hs> {
-    handshake_with(host, port, Prelude::None, groups, versions).await
+/// The one-byte answer to an SSLRequest: 'S' starts TLS, 'N' (or an error from a server too old to
+/// know SSL) means TLS is off; anything else is not PostgreSQL.
+fn postgres_answer(b: u8) -> anyhow::Result<()> {
+    match b {
+        b'S' => Ok(()),
+        b'N' | b'E' => anyhow::bail!("{NO_TLS}"),
+        _ => anyhow::bail!("not a PostgreSQL server"),
+    }
 }
 
-async fn handshake_with(host: &str, port: u16, pre: Prelude, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion])
+/// Payload length from a MySQL packet header (3 bytes little-endian length, 1 byte sequence number).
+fn mysql_len(h: [u8; 4]) -> anyhow::Result<usize> {
+    let n = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
+    anyhow::ensure!(n > 0 && n < 65536, "not a MySQL server");
+    Ok(n)
+}
+
+/// Reads the server greeting `g` (sent with header `h`) and builds the client's SSL request packet:
+/// header, then capabilities, max packet size, character set and 23 zero bytes.
+fn mysql_ssl_request(h: [u8; 4], g: &[u8]) -> anyhow::Result<Vec<u8>> {
+    match g.first() {
+        None => anyhow::bail!("not a MySQL server"),
+        Some(0xff) => anyhow::bail!("the server refused the connection"),
+        Some(_) => {}
+    }
+    // protocol version, server version (NUL-terminated), connection id (4), auth data (8), filler (1), capabilities (2)
+    let i = 1 + g[1..].iter().position(|b| *b == 0).ok_or_else(|| anyhow::anyhow!("not a MySQL server"))? + 1 + 4 + 8 + 1;
+    anyhow::ensure!(g.len() >= i + 2, "not a MySQL server");
+    let caps = u16::from_le_bytes([g[i], g[i + 1]]);
+    anyhow::ensure!(caps & CLIENT_SSL != 0, "{NO_TLS}");
+    let mut req = vec![32, 0, 0, h[3].wrapping_add(1)];
+    req.extend_from_slice(&(u32::from(CLIENT_SSL) | 0x0200 | 0x8000 | 0x0008_0000).to_le_bytes());
+    req.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+    req.push(0x2d);
+    req.extend_from_slice(&[0u8; 23]);
+    Ok(req)
+}
+
+async fn handshake_with(host: &str, port: u16, pre: Prelude, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion], wait: Wait)
     -> anyhow::Result<Hs> {
     let mut p = aws_lc_rs::default_provider();
     p.kx_groups = groups;
@@ -99,10 +140,10 @@ async fn handshake_with(host: &str, port: u16, pre: Prelude, groups: Vec<&'stati
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Inspect(p)))
         .with_no_client_auth();
-    let mut tcp = timeout(Duration::from_secs(6), TcpStream::connect((host, port))).await??;
-    prelude(&mut tcp, pre).await?;
+    let mut tcp = timeout(wait.connect, TcpStream::connect((host, port))).await??;
+    prelude(&mut tcp, pre, wait.reply).await?;
     let name = ServerName::try_from(host.to_string())?;
-    let tls = timeout(Duration::from_secs(8), TlsConnector::from(Arc::new(cfg)).connect(name, tcp)).await??;
+    let tls = timeout(wait.handshake, TlsConnector::from(Arc::new(cfg)).connect(name, tcp)).await??;
     let (_, c) = tls.get_ref();
     let version = match c.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3".to_string(),
@@ -133,64 +174,80 @@ pub async fn probe(host: &str, port: u16) -> Endpoint {
 
 /// Like `probe`, for databases: `pre` asks the server to switch to TLS first; `proto` names the database.
 pub async fn probe_with(host: &str, port: u16, pre: Prelude, proto: &str) -> Endpoint {
+    probe_within(host, port, pre, proto, WAIT).await
+}
+
+async fn probe_within(host: &str, port: u16, pre: Prelude, proto: &str, wait: Wait) -> Endpoint {
     let t = Instant::now();
-    // a host that does not answer on the port is reported once, without two slow handshakes
-    match timeout(Duration::from_secs(4), TcpStream::connect((host, port))).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            let mut ep = Endpoint::new(host, port, "");
-            ep.error = Some(if e.to_string().contains("refused") { "Connection refused".into() } else { e.to_string() });
-            ep.ms = t.elapsed().as_millis() as u64;
-            return ep;
-        }
-        Err(_) => {
-            let mut ep = Endpoint::new(host, port, "");
-            ep.error = Some("No answer on this port".into());
-            ep.ms = t.elapsed().as_millis() as u64;
-            return ep;
-        }
-    }
-    let all = &[&rustls::version::TLS13, &rustls::version::TLS12][..];
-    let pq = handshake_with(host, port, pre, vec![kx_group::X25519MLKEM768], &[&rustls::version::TLS13]).await;
-    let classic = handshake_with(host, port, pre, vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], all).await;
     let mut ep = Endpoint::new(host, port, "");
+    // a host that does not answer on the port is reported once, without two slow handshakes
+    let down = match timeout(wait.reach, TcpStream::connect((host, port))).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(if e.to_string().contains("refused") { "Connection refused".into() } else { e.to_string() }),
+        Err(_) => Some("No answer on this port".to_string()),
+    };
+    if down.is_some() {
+        ep.error = down;
+    } else {
+        let all = &[&rustls::version::TLS13, &rustls::version::TLS12][..];
+        let pq = handshake_with(host, port, pre, vec![kx_group::X25519MLKEM768], &[&rustls::version::TLS13], wait).await;
+        let classic = handshake_with(host, port, pre, vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], all, wait).await;
+        merge(&mut ep, pq, classic);
+    }
+    if !proto.is_empty() {
+        database(&mut ep, proto);
+    }
+    ep.ms = t.elapsed().as_millis() as u64;
+    ep
+}
+
+/// Fills in what the two handshakes found: version, group, suite and certificate from the classical
+/// one (the post-quantum one when only it worked), and why, when neither worked.
+fn merge(ep: &mut Endpoint, pq: anyhow::Result<Hs>, classic: anyhow::Result<Hs>) {
     ep.pq = pq.is_ok();
-    match (&pq, classic) {
-        (_, Ok(h)) => {
+    match (pq, classic) {
+        (_, Ok(h)) | (Ok(h), Err(_)) => {
             ep.protocol = h.version;
             ep.kx = if ep.pq { "X25519MLKEM768".into() } else { h.group };
             ep.suite = h.suite;
             ep.cert = h.cert.as_deref().map(cert_info);
         }
-        (Ok(h), Err(_)) => {
-            ep.protocol = h.version.clone();
-            ep.kx = "X25519MLKEM768".into();
-            ep.suite = h.suite.clone();
-            ep.cert = h.cert.as_deref().map(cert_info);
-        }
         (Err(_), Err(e)) => {
-            let msg = e.to_string();
-            ep.error = Some(if msg.contains("deadline") || msg.contains("elapsed") { "No answer on this port".into() }
-                            else if msg.contains("refused") { "Connection refused".into() }
-                            else if msg.contains("HandshakeFailure") || msg.contains("PeerIncompatible") || msg.contains("AlertReceived") {
-                                ep.protocol = "Legacy TLS".into();
-                                "No TLS 1.2 ECDHE or TLS 1.3: legacy RSA key exchange or an old protocol".into()
-                            } else { msg });
+            let (msg, legacy) = failure(&e.to_string());
+            if legacy {
+                ep.protocol = "Legacy TLS".into();
+            }
+            ep.error = Some(msg);
         }
     }
-    if !proto.is_empty() {
-        ep.db = proto.to_string();
-        if ep.error.as_deref().map(|e| e.contains(NO_TLS)).unwrap_or(false) {
-            ep.error = None;
-            ep.plaintext = true;
-            ep.protocol = format!("{proto} without TLS");
-            ep.kx = "none".into();
-        } else if ep.error.is_none() {
-            ep.protocol = format!("{proto} · {}", ep.protocol);
-        }
+}
+
+/// Words for a failed handshake, and whether it means the server only speaks legacy TLS
+/// (no shared ECDHE group or suite, or a protocol older than TLS 1.2).
+fn failure(msg: &str) -> (String, bool) {
+    if msg.contains("deadline") || msg.contains("elapsed") {
+        ("No answer on this port".into(), false)
+    } else if msg.contains("Connection refused") || msg.contains("actively refused") {
+        // the OS's words for a closed port (Unix, Windows); a database that answered "refused" keeps its own words
+        ("Connection refused".into(), false)
+    } else if ["HandshakeFailure", "fatal alert: ProtocolVersion", "peer is incompatible"].iter().any(|s| msg.contains(s)) {
+        ("No TLS 1.2 ECDHE or TLS 1.3: legacy RSA key exchange or an old protocol".into(), true)
+    } else {
+        (msg.to_string(), false)
     }
-    ep.ms = t.elapsed().as_millis() as u64;
-    ep
+}
+
+/// For a database: TLS switched off is a finding (plaintext), not an error, and the protocol names the database.
+fn database(ep: &mut Endpoint, proto: &str) {
+    ep.db = proto.to_string();
+    if ep.error.as_deref().map(|e| e.contains(NO_TLS)).unwrap_or(false) {
+        ep.error = None;
+        ep.plaintext = true;
+        ep.protocol = format!("{proto} without TLS");
+        ep.kx = "none".into();
+    } else if ep.error.is_none() {
+        ep.protocol = format!("{proto} · {}", ep.protocol);
+    }
 }
 
 /// Reads the parts of a certificate that matter here: key type and size, signature, expiry, CA flag.
