@@ -1,6 +1,7 @@
 //! Open-source engines Rot8 runs and merges, when they are installed:
 //!  - cbomkit-theia (PQCA/IBM, Apache-2.0): certificates, keys and crypto configs in folders and
 //!    container images; its CycloneDX CBOM is mapped into Rot8 findings.
+//!
 //! Engines are optional: if one is missing, Rot8 says so in the report and keeps its own checks.
 use crate::model::{Class, EngineRun, Finding, Place};
 use std::collections::HashMap;
@@ -20,7 +21,26 @@ pub fn is_trust_store(path: &str) -> bool {
 pub fn find(bin: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if let Some(h) = std::env::var_os("HOME") { dirs.push(PathBuf::from(h).join("go/bin")); }
-    dirs.into_iter().map(|d| d.join(bin)).find(|p| p.is_file())
+    find_in(bin, &dirs)
+}
+
+/// The first `dir/bin` that is a file, trying `dirs` in order.
+fn find_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(bin)).find(|p| p.is_file())
+}
+
+/// Folders a code scan skips: caches, dependencies, version control and build output.
+const IGNORE: &str = "__pycache__/,**/__pycache__/,*.pyc,node_modules/,**/node_modules/,.git/,.venv/,venv/,target/,dist/,build/";
+
+/// The cbomkit-theia command line for `dir <path>` (with the ignore list) or `image <name>`.
+fn args<'a>(kind: &'a str, target: &'a str) -> Vec<&'a str> {
+    if kind == "dir" { vec![kind, target, "--ignore", IGNORE] } else { vec![kind, target] }
+}
+
+/// A failed run's status: the last non-blank line of its error output, at most 120 characters.
+fn failure(stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    format!("failed: {}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>())
 }
 
 /// Runs `cbomkit-theia dir <path>` or `cbomkit-theia image <name>` and maps the CBOM.
@@ -32,19 +52,28 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
         run.status = "not installed (go install github.com/cbomkit/cbomkit-theia@latest)".into();
         return (vec![], run);
     };
-    let out = tokio::time::timeout(Duration::from_secs(900), tokio::process::Command::new(bin).args(if kind == "dir" { vec![kind, target, "--ignore", "__pycache__/,**/__pycache__/,*.pyc,node_modules/,**/node_modules/,.git/,.venv/,venv/,target/,dist/,build/"] } else { vec![kind, target] }).kill_on_drop(true).output()).await;
+    let out = tokio::time::timeout(Duration::from_secs(900), tokio::process::Command::new(bin).args(args(kind, target)).kill_on_drop(true).output()).await;
     run.secs = t.elapsed().as_secs_f32();
     let bom: serde_json::Value = match out {
         Ok(Ok(o)) if o.status.success() => serde_json::from_slice(&o.stdout).unwrap_or_default(),
-        Ok(Ok(o)) => { run.status = format!("failed: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("").chars().take(120).collect::<String>()); return (vec![], run); }
+        Ok(Ok(o)) => { run.status = failure(&o.stderr); return (vec![], run); }
         Ok(Err(e)) => { run.status = format!("failed: {e}"); return (vec![], run); }
         Err(_) => { run.status = "timed out after 15 minutes".into(); return (vec![], run); }
     };
+    let out = map_cbom(kind, target, &bom, &mut run);
+    (out, run)
+}
+
+/// Maps a cbomkit-theia CycloneDX CBOM into findings: certificates (except public root CAs from a
+/// trust store or a bundle of 20 or more at one place, which are counted in `run.left_out`) and
+/// private or secret keys. Algorithms and other assets only count towards `run.items`. An image
+/// with no components at all was not read, which `run.status` says.
+fn map_cbom(kind: &str, target: &str, bom: &serde_json::Value, run: &mut EngineRun) -> Vec<Finding> {
     let comps = bom.get("components").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     run.items = comps.len();
     if kind == "image" && comps.is_empty() {
         run.status = "found nothing: the image was not read (check the name, platform or registry access)".into();
-        return (vec![], run);
+        return vec![];
     }
     let by_ref: HashMap<String, &serde_json::Value> = comps.iter().filter_map(|c| Some((c.get("bom-ref")?.as_str()?.to_string(), c))).collect();
     let loc = |c: &serde_json::Value| c.pointer("/evidence/occurrences/0/location").and_then(|l| l.as_str()).unwrap_or("").to_string();
@@ -103,7 +132,7 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
     if !skipped.is_empty() {
         run.note = format!("{} public root CAs from the operating system's trust store were left out of {target}: the OS vendor updates them.", skipped.len());
     }
-    (out, run)
+    out
 }
 
 #[cfg(test)]

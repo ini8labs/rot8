@@ -21,21 +21,64 @@ pub struct ImageInfo {
     pub bytes: u64,
 }
 
+/// Splits `name:tag` into the name and the tag; a colon before the last `/` belongs to a registry port.
+fn split_tag(name: &str) -> (&str, Option<&str>) {
+    match name.rfind(':') {
+        Some(i) if !name[i..].contains('/') => (&name[..i], Some(&name[i + 1..])),
+        _ => (name, None),
+    }
+}
+
+/// An image reference as (registry, repository, tag or digest), the way Docker reads it: no registry
+/// means Docker Hub, and a one-part Docker Hub name is an official image under `library/`. With both a
+/// tag and a digest (`name:tag@sha256:…`) the digest decides.
 fn parse_ref(r: &str) -> (String, String, String) {
     let (name, reference) = match r.split_once('@') {
-        Some((n, d)) => (n.to_string(), d.to_string()),
-        None => match r.rfind(':') {
-            Some(i) if !r[i..].contains('/') => (r[..i].to_string(), r[i + 1..].to_string()),
-            _ => (r.to_string(), "latest".into()),
-        },
+        Some((n, d)) => (split_tag(n).0, d.to_string()),
+        None => { let (n, t) = split_tag(r); (n, t.unwrap_or("latest").to_string()) }
     };
+    let hub = |repo: &str| if repo.contains('/') { repo.to_string() } else { format!("library/{repo}") };
     let first = name.split('/').next().unwrap_or("");
     if name.contains('/') && (first.contains('.') || first.contains(':') || first == "localhost") {
         let (reg, repo) = name.split_once('/').unwrap();
+        // docker.io is a name for Docker Hub, whose registry API is served by registry-1.docker.io
+        if matches!(reg, "docker.io" | "index.docker.io" | "registry-1.docker.io") {
+            return ("registry-1.docker.io".into(), hub(repo), reference);
+        }
         (reg.to_string(), repo.to_string(), reference)
     } else {
-        ("registry-1.docker.io".into(), if name.contains('/') { name } else { format!("library/{name}") }, reference)
+        ("registry-1.docker.io".into(), hub(name), reference)
     }
+}
+
+/// Where to get a pull token, from a registry's challenge `Bearer realm="…",service="…",scope="…"`: the
+/// realm URL with service and scope as query parameters. None without a Bearer challenge and a URL realm.
+fn token_url(challenge: &str) -> Option<reqwest::Url> {
+    let h = challenge.trim();
+    if !h.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("bearer ")) { return None; }
+    let field = |k: &str| h.split(&format!("{k}=\"")).nth(1).and_then(|s| s.split('"').next()).map(String::from);
+    let realm = field("realm")?;
+    let mut q = vec![];
+    if let Some(s) = field("service") { q.push(("service", s)); }
+    if let Some(s) = field("scope") { q.push(("scope", s)); }
+    reqwest::Url::parse_with_params(&realm, &q).ok()
+}
+
+/// The token in a registry's token answer (`token`, or OAuth-style `access_token`).
+fn token_of(v: &serde_json::Value) -> Option<String> {
+    v.get("token").or_else(|| v.get("access_token")).and_then(|t| t.as_str()).map(String::from)
+}
+
+/// The manifest digest to read from an image index: linux/amd64 if listed, else the first entry.
+fn pick_manifest(list: &[serde_json::Value]) -> Option<String> {
+    let pick = list.iter().find(|x| x.pointer("/platform/os").and_then(|v| v.as_str()) == Some("linux") && x.pointer("/platform/architecture").and_then(|v| v.as_str()) == Some("amd64"))
+        .or_else(|| list.first())?;
+    Some(pick.get("digest").and_then(|v| v.as_str()).unwrap_or("").to_string())
+}
+
+/// The environment (`KEY=value` lines) in an image config blob.
+fn env_of(cfg: &serde_json::Value) -> Vec<String> {
+    cfg.pointer("/config/Env").and_then(|e| e.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 struct Reg {
@@ -52,15 +95,10 @@ impl Reg {
             if let Some(t) = &self.token { req = req.bearer_auth(t); }
             let res = req.send().await?;
             if res.status() == 401 && self.token.is_none() {
-                let h = res.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                let field = |k: &str| h.split(&format!("{k}=\"")).nth(1).and_then(|s| s.split('"').next()).map(String::from);
-                let realm = field("realm").ok_or_else(|| anyhow::anyhow!("registry asked for login"))?;
-                let mut q = vec![];
-                if let Some(s) = field("service") { q.push(("service", s)); }
-                if let Some(s) = field("scope") { q.push(("scope", s)); }
-                let url = reqwest::Url::parse_with_params(&realm, &q)?;
+                let h = res.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or("");
+                let url = token_url(h).ok_or_else(|| anyhow::anyhow!("registry asked for login"))?;
                 let v: serde_json::Value = self.c.get(url).send().await?.json().await?;
-                self.token = v.get("token").or_else(|| v.get("access_token")).and_then(|t| t.as_str()).map(String::from);
+                self.token = token_of(&v);
                 anyhow::ensure!(self.token.is_some(), "no registry token (private image?)");
                 continue;
             }
@@ -79,11 +117,17 @@ fn version_of(v: &str) -> (u32, u32) {
     (it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
+/// An OpenSSL package (Alpine, Debian, Ubuntu names). `libcrypto++` is Crypto++, a different library.
+fn is_openssl(p: &str) -> bool {
+    p.starts_with("libssl") || p == "openssl" || (p.starts_with("libcrypto") && !p.starts_with("libcrypto++"))
+}
+
+/// The TLS libraries installed, as (package, version), sorted, from the package databases read.
 fn packages(files: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut out = vec![];
     let mut push = |p: &str, v: &str| {
         let p = p.trim();
-        if p.starts_with("libssl") || p == "openssl" || p.starts_with("libcrypto") || p.starts_with("libgnutls") || p.starts_with("libwolfssl") {
+        if is_openssl(p) || p.starts_with("libgnutls") || p.starts_with("libwolfssl") {
             out.push((p.to_string(), v.trim().to_string()));
         }
     };
@@ -97,7 +141,8 @@ fn packages(files: &BTreeMap<String, String>) -> Vec<(String, String)> {
         if path == "var/lib/dpkg/status" || path.starts_with("var/lib/dpkg/status.d/") {
             for rec in text.split("\n\n") {
                 let get = |k: &str| rec.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("");
-                if !get("Status: ").is_empty() && !get("Status: ").contains("installed") { continue; }
+                // "Status: want flag state": the files are gone when the state is not-installed or config-files
+                if matches!(get("Status: ").split_whitespace().nth(2), Some("not-installed" | "config-files")) { continue; }
                 push(get("Package: "), get("Version: "));
             }
         }
@@ -108,7 +153,7 @@ fn packages(files: &BTreeMap<String, String>) -> Vec<(String, String)> {
 }
 
 fn verdict(info: &mut ImageInfo) {
-    let ossl: Vec<&(String, String)> = info.tls.iter().filter(|(p, _)| p.starts_with("libssl") || p == "openssl" || p.starts_with("libcrypto")).collect();
+    let ossl: Vec<&(String, String)> = info.tls.iter().filter(|(p, _)| is_openssl(p)).collect();
     let node = info.env.iter().find_map(|e| e.strip_prefix("NODE_VERSION=")).map(String::from);
     if let Some((p, v)) = ossl.iter().max_by_key(|(_, v)| version_of(v)) {
         let (ma, mi) = version_of(v);
@@ -129,7 +174,8 @@ fn verdict(info: &mut ImageInfo) {
         if (17..=20).contains(&major) {
             info.capable = Some(false);
             info.lib = format!("Node {n} (bundled OpenSSL 3.0)");
-            info.summary = format!("Node {n} bundles OpenSSL 3.0, which cannot offer hybrid post-quantum key exchange{}", if major <= 18 { "; Node 18 is also past end of life" } else { "" });
+            // Node 17 to 20 are all past end of life (Node 20 since 30 April 2026)
+            info.summary = format!("Node {n} bundles OpenSSL 3.0, which cannot offer hybrid post-quantum key exchange; Node {major} is also past end of life");
         } else {
             info.summary = format!("Node {n} bundles its own OpenSSL: check with `node -p process.versions.openssl`. {}", info.summary);
         }
@@ -137,27 +183,34 @@ fn verdict(info: &mut ImageInfo) {
 }
 
 pub async fn inspect(image: &str) -> ImageInfo {
+    inspect_via(image, "https", reqwest::Client::builder()).await
+}
+
+/// `inspect` with the registry reached over `scheme` with a client from `client` (tests run a
+/// plain-HTTP registry on loopback and turn proxies off).
+async fn inspect_via(image: &str, scheme: &str, client: reqwest::ClientBuilder) -> ImageInfo {
     let mut info = ImageInfo { image: image.into(), ..Default::default() };
-    if let Err(e) = inspect_inner(image, &mut info).await { info.error = Some(e.to_string()); }
-    verdict(&mut info);
-    if info.error.is_some() { info.capable = None; }
+    // an image that was not read gets no verdict: no summary, no library, capable stays None
+    match inspect_inner(&mut info, scheme, client).await {
+        Ok(()) => verdict(&mut info),
+        Err(e) => info.error = Some(e.to_string()),
+    }
     info
 }
 
-async fn inspect_inner(image: &str, info: &mut ImageInfo) -> anyhow::Result<()> {
-    let (reg, repo, reference) = parse_ref(image);
-    let mut r = Reg { c: reqwest::Client::builder().timeout(Duration::from_secs(600)).build()?, base: format!("https://{reg}/v2/{repo}"), token: None };
+async fn inspect_inner(info: &mut ImageInfo, scheme: &str, client: reqwest::ClientBuilder) -> anyhow::Result<()> {
+    let image = info.image.clone();
+    let (reg, repo, reference) = parse_ref(&image);
+    let mut r = Reg { c: client.timeout(Duration::from_secs(600)).build()?, base: format!("{scheme}://{reg}/v2/{repo}"), token: None };
     let accept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
     let mut m: serde_json::Value = r.get(&format!("/manifests/{reference}"), accept).await?.json().await?;
     if let Some(list) = m.get("manifests").and_then(|x| x.as_array()).cloned() {
-        let pick = list.iter().find(|x| x.pointer("/platform/os").and_then(|v| v.as_str()) == Some("linux") && x.pointer("/platform/architecture").and_then(|v| v.as_str()) == Some("amd64"))
-            .or_else(|| list.first()).ok_or_else(|| anyhow::anyhow!("empty image index"))?;
-        let d = pick.get("digest").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let d = pick_manifest(&list).ok_or_else(|| anyhow::anyhow!("empty image index"))?;
         m = r.get(&format!("/manifests/{d}"), accept).await?.json().await?;
     }
     if let Some(cd) = m.pointer("/config/digest").and_then(|v| v.as_str()) {
         let cfg: serde_json::Value = r.get(&format!("/blobs/{cd}"), "*/*").await?.json().await?;
-        info.env = cfg.pointer("/config/Env").and_then(|e| e.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        info.env = env_of(&cfg);
     }
     let layers = m.get("layers").and_then(|l| l.as_array()).cloned().unwrap_or_default();
     anyhow::ensure!(!layers.is_empty(), "no layers in the manifest");
@@ -170,26 +223,35 @@ async fn inspect_inner(image: &str, info: &mut ImageInfo) -> anyhow::Result<()> 
         if mt.contains("zstd") { continue; }
         let body = r.get(&format!("/blobs/{d}"), "*/*").await?.bytes().await?;
         info.bytes += body.len() as u64;
-        let found = tokio::task::spawn_blocking(move || -> Vec<(String, String)> {
-            let mut out = vec![];
-            let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(&body[..]));
-            let Ok(entries) = ar.entries() else { return out };
-            for e in entries.flatten() {
-                let mut e = e;
-                let p = e.path().map(|p| p.to_string_lossy().trim_start_matches("./").trim_start_matches('/').to_string()).unwrap_or_default();
-                if WANT.contains(&p.as_str()) || p.starts_with("var/lib/dpkg/status.d/") {
-                    let mut s = String::new();
-                    if e.read_to_string(&mut s).is_ok() && !s.is_empty() { out.push((p, s)); }
-                }
-            }
-            out
-        }).await?;
+        let found = tokio::task::spawn_blocking(move || scan_layer(&body)).await?;
         for (p, s) in found { files.insert(p, s); }
     }
-    info.os = files.get("etc/os-release").or_else(|| files.get("usr/lib/os-release"))
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|s| s.trim_matches('"').to_string())).unwrap_or_default();
+    info.os = os_name(&files);
     info.tls = packages(&files);
     Ok(())
+}
+
+/// The package databases and os-release files in one gzip-compressed tar layer, as (path, text).
+/// Empty files (symlinks, whiteout markers) are skipped; a damaged layer gives what was read before the damage.
+fn scan_layer(body: &[u8]) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(body));
+    let Ok(entries) = ar.entries() else { return out };
+    for e in entries.flatten() {
+        let mut e = e;
+        let p = e.path().map(|p| p.to_string_lossy().trim_start_matches("./").trim_start_matches('/').to_string()).unwrap_or_default();
+        if WANT.contains(&p.as_str()) || p.starts_with("var/lib/dpkg/status.d/") {
+            let mut s = String::new();
+            if e.read_to_string(&mut s).is_ok() && !s.is_empty() { out.push((p, s)); }
+        }
+    }
+    out
+}
+
+/// PRETTY_NAME from etc/os-release, else usr/lib/os-release ("" if neither has one).
+fn os_name(files: &BTreeMap<String, String>) -> String {
+    files.get("etc/os-release").or_else(|| files.get("usr/lib/os-release"))
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|s| s.trim_matches('"').to_string())).unwrap_or_default()
 }
 
 #[cfg(test)]

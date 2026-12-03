@@ -3,6 +3,7 @@
 //! and databases). Read-only: it never reads secrets or changes anything.
 use std::time::Duration;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Service {
     pub host: String,
     pub port: u16,
@@ -10,6 +11,7 @@ pub struct Service {
     pub db: Option<&'static str>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
     pub images: Vec<String>,
     pub services: Vec<Service>,
@@ -41,10 +43,23 @@ pub async fn discover() -> anyhow::Result<Found> {
     let token = std::fs::read_to_string(format!("{SA}/token"))?;
     let ca = reqwest::Certificate::from_pem(&std::fs::read(format!("{SA}/ca.crt"))?)?;
     let c = reqwest::Client::builder().add_root_certificate(ca).timeout(Duration::from_secs(30)).build()?;
-    let base = if host.contains(':') { format!("https://[{host}]:{port}") } else { format!("https://{host}:{port}") };
+    let base = api_base(&host, &port);
     let get = |path: &str| c.get(format!("{base}{path}")).bearer_auth(token.trim()).send();
 
     let pods: serde_json::Value = get("/api/v1/pods?limit=2000").await?.error_for_status()?.json().await?;
+    let svcs: serde_json::Value = get("/api/v1/services?limit=2000").await?.error_for_status()?.json().await?;
+    Ok(parse(&pods, &svcs))
+}
+
+/// The API server's base URL; an IPv6 address goes in brackets.
+fn api_base(host: &str, port: &str) -> String {
+    if host.contains(':') { format!("https://[{host}]:{port}") } else { format!("https://{host}:{port}") }
+}
+
+/// What the cluster runs, from the pod and service lists the API returned: every image (containers,
+/// then init containers, first seen first, no duplicates), how many namespaces have pods, and the
+/// service ports that look like TLS or a database. ExternalName services point outside and are skipped.
+fn parse(pods: &serde_json::Value, svcs: &serde_json::Value) -> Found {
     let mut images: Vec<String> = vec![];
     let mut nss = std::collections::BTreeSet::new();
     for p in pods["items"].as_array().cloned().unwrap_or_default() {
@@ -55,13 +70,14 @@ pub async fn discover() -> anyhow::Result<Found> {
             }
         }
     }
-    let svcs: serde_json::Value = get("/api/v1/services?limit=2000").await?.error_for_status()?.json().await?;
     let mut services = vec![];
     for s in svcs["items"].as_array().cloned().unwrap_or_default() {
         let (name, ns) = (s.pointer("/metadata/name").and_then(|x| x.as_str()).unwrap_or(""), s.pointer("/metadata/namespace").and_then(|x| x.as_str()).unwrap_or(""));
-        if s.pointer("/spec/type").and_then(|x| x.as_str()) == Some("ExternalName") { continue; }
+        // without a name and namespace there is no host to check (it would be "..svc")
+        if name.is_empty() || ns.is_empty() || s.pointer("/spec/type").and_then(|x| x.as_str()) == Some("ExternalName") { continue; }
         for p in s.pointer("/spec/ports").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
-            let port = p.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+            // a port that is missing, 0 or above 65535 is not one we can check (and must not wrap around)
+            let Some(port) = p.get("port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()).filter(|&x| x != 0) else { continue };
             let pname = format!("{} {} {}", p.get("name").and_then(|x| x.as_str()).unwrap_or(""), p.get("appProtocol").and_then(|x| x.as_str()).unwrap_or(""), name);
             let db = db_kind(port, &pname);
             if db.is_some() || tls_port(port, &pname) {
@@ -69,7 +85,7 @@ pub async fn discover() -> anyhow::Result<Found> {
             }
         }
     }
-    Ok(Found { images, services, namespaces: nss.len() })
+    Found { images, services, namespaces: nss.len() }
 }
 
 #[cfg(test)]

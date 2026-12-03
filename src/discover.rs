@@ -3,6 +3,7 @@
 //!  - about 300 common names looked up in DNS, with wildcard-DNS detection
 //!  - links in the homepage, its scripts and its Content-Security-Policy (what a browser loads anyway)
 //!  - MX records (mail), and later the names inside each server's certificate
+//!
 //! Every name must resolve before it is checked. The hosting provider is read from CNAMEs and
 //! Cloudflare's published IP ranges, so platform-run hosts can be routed to "ask the vendor".
 use hickory_resolver::TokioResolver;
@@ -66,6 +67,15 @@ pub struct HostInfo {
     pub found_by: Vec<String>,
 }
 
+impl HostInfo {
+    /// A resolved host; its provider is read from its CNAME and addresses.
+    fn new(name: String, ips: Vec<IpAddr>, cname: Option<String>, found_by: Vec<String>) -> Self {
+        let mut h = HostInfo { name, ips, cname, provider: None, found_by };
+        h.provider = provider(h.cname.as_deref(), &h.ips);
+        h
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Discovery {
     pub hosts: Vec<HostInfo>,
@@ -77,7 +87,9 @@ pub struct Discovery {
 
 pub fn valid_domain(d: &str) -> bool {
     let d = d.trim_end_matches('.');
-    d.len() <= 253 && d.contains('.') && d.split('.').all(|l| {
+    // a top-level domain is never all digits (RFC 3696 section 2), which also keeps IP addresses out
+    let numeric_tld = d.rsplit('.').next().is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()));
+    d.len() <= 253 && d.contains('.') && !numeric_tld && d.split('.').all(|l| {
         !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
 }
@@ -97,49 +109,79 @@ fn client() -> reqwest::Client {
         .redirect(reqwest::redirect::Policy::limited(5)).build().unwrap()
 }
 
+/// Names in a crt.sh JSON answer: each row's `name_value` holds one or more names, one per line.
+/// Anything that is not a JSON array of rows gives no names.
+fn crtsh_names(body: &[u8]) -> Vec<String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(body).unwrap_or_default();
+    rows.iter().filter_map(|r| r.get("name_value")?.as_str()).flat_map(|v| v.split('\n').map(|s| s.trim().to_lowercase()).collect::<Vec<_>>()).collect()
+}
+
+/// Names in a Cert Spotter issuances answer (`[{"dns_names": [...]}, ...]`).
+fn certspotter_names(body: &[u8]) -> Vec<String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(body).unwrap_or_default();
+    rows.iter().filter_map(|r| r.get("dns_names")?.as_array().cloned()).flatten().filter_map(|v| v.as_str().map(|s| s.to_lowercase())).collect()
+}
+
+/// Names in an AlienVault OTX passive DNS answer (`{"passive_dns": [{"hostname": ...}, ...]}`).
+fn otx_names(body: &[u8]) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    v.get("passive_dns").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|x| x.get("hostname")?.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default()
+}
+
 async fn crtsh(domain: &str) -> Vec<String> {
     let url = format!("https://crt.sh/?q=%25.{domain}&output=json&exclude=expired");
     let Ok(r) = client().get(&url).timeout(Duration::from_secs(25)).send().await else { return vec![] };
-    let rows: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
-    rows.iter().filter_map(|r| r.get("name_value")?.as_str()).flat_map(|v| v.split('\n').map(|s| s.trim().to_lowercase()).collect::<Vec<_>>()).collect()
+    crtsh_names(&r.bytes().await.unwrap_or_default())
 }
 
 async fn certspotter(domain: &str) -> Vec<String> {
     let url = format!("https://api.certspotter.com/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names");
     let Ok(r) = client().get(&url).send().await else { return vec![] };
-    let rows: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
-    rows.iter().filter_map(|r| r.get("dns_names")?.as_array().cloned()).flatten().filter_map(|v| v.as_str().map(|s| s.to_lowercase())).collect()
+    certspotter_names(&r.bytes().await.unwrap_or_default())
 }
 
 async fn otx(domain: &str) -> Vec<String> {
     let url = format!("https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns");
     let Ok(r) = client().get(&url).send().await else { return vec![] };
-    let v: serde_json::Value = r.json().await.unwrap_or_default();
-    v.get("passive_dns").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|x| x.get("hostname")?.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default()
+    otx_names(&r.bytes().await.unwrap_or_default())
+}
+
+/// Matches names that end in `domain` (any case), for scanning HTML, JavaScript and CSP headers.
+fn host_regex(domain: &str) -> Regex {
+    Regex::new(&format!(r"(?i)\b([a-z0-9][a-z0-9.-]*\.{})\b", regex::escape(domain))).unwrap()
+}
+
+/// Every name `host_re` finds in `text`, lowercased.
+fn names_in(host_re: &Regex, text: &str) -> Vec<String> {
+    host_re.captures_iter(text).map(|m| m[1].to_lowercase()).collect()
+}
+
+/// The page's first six `<script src>` URLs, resolved against the page, keeping only those on `domain`.
+fn script_urls(page: &reqwest::Url, body: &str, domain: &str) -> Vec<reqwest::Url> {
+    let src_re = Regex::new(r#"(?i)<script[^>]+src=["']([^"']+)["']"#).unwrap();
+    src_re.captures_iter(body).take(6).filter_map(|s| page.join(&s[1]).ok())
+        .filter(|u| u.host_str().map(|h| under(h, domain)).unwrap_or(false)).collect()
 }
 
 /// Hostnames the site itself points to: homepage HTML, up to six of its scripts, and its CSP header.
 async fn site_links(domain: &str) -> Vec<String> {
-    let host_re = Regex::new(&format!(r"(?i)\b([a-z0-9][a-z0-9.-]*\.{})\b", regex::escape(domain))).unwrap();
-    let src_re = Regex::new(r#"(?i)<script[^>]+src=["']([^"']+)["']"#).unwrap();
+    let host_re = host_regex(domain);
     let c = client();
     let mut out = vec![];
     for base in [format!("https://{domain}/"), format!("https://www.{domain}/")] {
         let Ok(r) = c.get(&base).timeout(Duration::from_secs(12)).send().await else { continue };
         let final_url = r.url().clone();
         if let Some(csp) = r.headers().get("content-security-policy").and_then(|v| v.to_str().ok()) {
-            out.extend(host_re.captures_iter(csp).map(|m| m[1].to_lowercase()));
+            out.extend(names_in(&host_re, csp));
         }
         let Ok(body) = r.text().await else { continue };
         let body: String = body.chars().take(2_000_000).collect();
-        out.extend(host_re.captures_iter(&body).map(|m| m[1].to_lowercase()));
-        for s in src_re.captures_iter(&body).take(6) {
-            let Ok(u) = final_url.join(&s[1]) else { continue };
-            if !u.host_str().map(|h| under(h, domain)).unwrap_or(false) { continue; }
+        out.extend(names_in(&host_re, &body));
+        for u in script_urls(&final_url, &body, domain) {
             if let Ok(js) = c.get(u).timeout(Duration::from_secs(10)).send().await
                 && let Ok(t) = js.text().await {
                     let t: String = t.chars().take(4_000_000).collect();
-                    out.extend(host_re.captures_iter(&t).map(|m| m[1].to_lowercase()));
+                    out.extend(names_in(&host_re, &t));
                 }
         }
     }
@@ -181,8 +223,10 @@ async fn resolve(res: &TokioResolver, name: &str) -> Option<(Vec<IpAddr>, Option
     Some((ips, cname))
 }
 
-pub async fn discover(domain: &str, extra: &[String], use_osint: bool) -> Discovery {
-    let res = TokioResolver::builder_tokio().and_then(|b| b.build()).expect("DNS resolver");
+/// Every candidate name under `domain` with the sources that named it: the domain and www, the
+/// names you gave, each (source, names) list, then the common names. Names are trimmed, lowercased
+/// and lose a trailing dot; wildcards and names outside the domain are dropped.
+fn candidates(domain: &str, extra: &[String], sources: &[(&str, &[String])]) -> BTreeMap<String, BTreeSet<String>> {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut add = |src: &str, n: &str| {
         let n = n.trim().trim_end_matches('.').to_lowercase();
@@ -191,13 +235,47 @@ pub async fn discover(domain: &str, extra: &[String], use_osint: bool) -> Discov
     add("domain", domain);
     add("domain", &format!("www.{domain}"));
     for e in extra { add("you", e); }
+    for (src, names) in sources { for n in *names { add(src, n); } }
+    for l in COMMON.split_whitespace() { add("DNS name check", &format!("{l}.{domain}")); }
+    found
+}
+
+/// A candidate that resolved: its name, the sources that named it, its addresses and its CNAME.
+type Resolved = (String, BTreeSet<String>, Vec<IpAddr>, Option<String>);
+
+/// Turns resolved candidates into hosts and counts hosts per source. With wildcard DNS (`wild` holds
+/// the addresses random names resolve to), a name only guessed from the common list whose addresses
+/// are all wildcard addresses is not a real host and is dropped. Order: the domain and www first,
+/// then names seen by more sources, then fewer labels, then shorter names, then by name.
+fn assemble(domain: &str, resolved: Vec<Resolved>, wild: &BTreeSet<IpAddr>) -> (Vec<HostInfo>, BTreeMap<String, usize>) {
+    let mut hosts = vec![];
+    let mut per_source: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, srcs, ips, cname) in resolved {
+        let only_guess = srcs.len() == 1 && srcs.contains("DNS name check");
+        if only_guess && !wild.is_empty() && ips.iter().all(|i| wild.contains(i)) { continue; }
+        for s in &srcs { *per_source.entry(s.clone()).or_default() += 1; }
+        hosts.push(HostInfo::new(name, ips, cname, srcs.into_iter().collect()));
+    }
+    let www = format!("www.{domain}");
+    hosts.sort_by_key(|h| (!(h.name == domain || h.name == www), std::cmp::Reverse(h.found_by.len()), h.name.matches('.').count(), h.name.len(), h.name.clone()));
+    (hosts, per_source)
+}
+
+/// A mail server from an MX record's exchange name; None for the "no mail" record "." (RFC 7505).
+fn mx_host(exchange: &str) -> Option<HostInfo> {
+    let ex = exchange.trim_end_matches('.').to_lowercase();
+    if ex.is_empty() { return None; }
+    let prov = provider(Some(&ex), &[]);
+    Some(HostInfo { name: ex, ips: vec![], cname: None, provider: prov, found_by: vec!["MX record".into()] })
+}
+
+pub async fn discover(domain: &str, extra: &[String], use_osint: bool) -> Discovery {
+    let res = TokioResolver::builder_tokio().and_then(|b| b.build()).expect("DNS resolver");
     let (ct1, ct2, pdns, links) = if use_osint {
         tokio::join!(crtsh(domain), certspotter(domain), otx(domain), site_links(domain))
     } else { (vec![], vec![], vec![], site_links(domain).await) };
-    for n in ct1.iter().chain(ct2.iter()) { add("certificate logs", n); }
-    for n in &pdns { add("passive DNS", n); }
-    for n in &links { add("website links", n); }
-    for l in COMMON.split_whitespace() { add("DNS name check", &format!("{l}.{domain}")); }
+    let found = candidates(domain, extra, &[("certificate logs", ct1.as_slice()), ("certificate logs", ct2.as_slice()),
+        ("passive DNS", pdns.as_slice()), ("website links", links.as_slice())]);
 
     // wildcard DNS: if random names resolve, guessed names that land on the same addresses are not real hosts
     let mut wild: BTreeSet<IpAddr> = BTreeSet::new();
@@ -215,28 +293,17 @@ pub async fn discover(domain: &str, extra: &[String], use_osint: bool) -> Discov
             resolve(&res, &name).await.map(|(ips, cname)| (name, srcs, ips, cname))
         }));
     }
-    let mut hosts = vec![];
-    let mut per_source: BTreeMap<String, usize> = BTreeMap::new();
+    let mut resolved = vec![];
     for t in tasks {
-        let Ok(Some((name, srcs, ips, cname))) = t.await else { continue };
-        let only_guess = srcs.len() == 1 && srcs.contains("DNS name check");
-        if only_guess && !wild.is_empty() && ips.iter().all(|i| wild.contains(i)) { continue; }
-        for s in &srcs { *per_source.entry(s.clone()).or_default() += 1; }
-        let prov = provider(cname.as_deref(), &ips);
-        hosts.push(HostInfo { name, ips, cname, provider: prov, found_by: srcs.into_iter().collect() });
+        if let Ok(Some(r)) = t.await { resolved.push(r); }
     }
-    // order: the domain and www first, then names seen by more sources, then by length
-    hosts.sort_by_key(|h| (!(h.name == domain || h.name == format!("www.{domain}")), std::cmp::Reverse(h.found_by.len()), h.name.matches('.').count(), h.name.len()));
+    let (hosts, per_source) = assemble(domain, resolved, &wild);
 
     let mut mx = vec![];
     if let Ok(Ok(look)) = tokio::time::timeout(Duration::from_secs(5), res.mx_lookup(format!("{domain}.").as_str())).await {
         for r in look.answers() {
-            if let hickory_resolver::proto::rr::RData::MX(m) = &r.data {
-                let ex = m.exchange.to_string().trim_end_matches('.').to_lowercase();
-                if ex.is_empty() { continue; }
-                let prov = provider(Some(&ex), &[]);
-                mx.push(HostInfo { name: ex, ips: vec![], cname: None, provider: prov, found_by: vec!["MX record".into()] });
-            }
+            if let hickory_resolver::proto::rr::RData::MX(m) = &r.data
+                && let Some(h) = mx_host(&m.exchange.to_string()) { mx.push(h); }
         }
     }
     Discovery { hosts, mx, per_source, candidates, wildcard: !wild.is_empty() }
@@ -249,8 +316,7 @@ pub async fn resolve_more(domain: &str, names: &[String]) -> Vec<HostInfo> {
     for n in names {
         if !under(n, domain) { continue; }
         if let Some((ips, cname)) = resolve(&res, n).await {
-            let prov = provider(cname.as_deref(), &ips);
-            out.push(HostInfo { name: n.clone(), ips, cname, provider: prov, found_by: vec!["certificate names".into()] });
+            out.push(HostInfo::new(n.clone(), ips, cname, vec!["certificate names".into()]));
         }
     }
     out
