@@ -1,0 +1,3 @@
+Port 22
+KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256
+HostKey /etc/ssh/ssh_host_rsa_key
