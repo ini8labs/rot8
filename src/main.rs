@@ -1,6 +1,7 @@
 //! rot8: find every RSA and elliptic-curve lock, rank it, and say how to rotate it.
 mod dash;
 mod discover;
+mod engines;
 mod files;
 mod model;
 mod report;
@@ -60,6 +61,9 @@ enum Cmd {
         domain: Option<String>,
         #[arg(long = "repos")]
         repos: Vec<PathBuf>,
+        /// Container images to scan with cbomkit-theia (needs Docker), e.g. nginx:1.27
+        #[arg(long = "images")]
+        images: Vec<String>,
         #[arg(long = "host")]
         hosts: Vec<String>,
         #[arg(long)]
@@ -156,11 +160,12 @@ pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_o
         notes.push(format!("Self-hosted mail servers ({}) are listed but not checked yet: SMTP STARTTLS comes in the next version.",
             disc.mx.iter().filter(|m| m.provider.is_none()).map(|m| m.name.clone()).collect::<Vec<_>>().join(", ")));
     }
-    let run = EngineRun { name: "rot8 discovery + TLS probe (rustls + aws-lc-rs)".into(), what: "Outside".into(), status: "ok".into(), items: eps.len(), secs: t.elapsed().as_secs_f32() };
+    let run = EngineRun { name: "rot8 discovery + TLS probe (rustls + aws-lc-rs)".into(), what: "Outside".into(), status: "ok".into(), items: eps.len(), secs: t.elapsed().as_secs_f32(), note: String::new() };
     (eps, findings, run, notes)
 }
 
 pub fn build_report(target: &str, mode: &str, eps: Vec<Endpoint>, mut findings: Vec<Finding>, engines: Vec<EngineRun>, mut notes: Vec<String>, data_years: Option<f32>) -> Report {
+    for e in &engines { if !e.note.is_empty() { notes.push(e.note.clone()); } }
     findings.extend(rules::endpoint_findings(&eps));
     let n = findings.len();
     let locks = rules::decide(findings, data_years);
@@ -216,7 +221,7 @@ async fn main() -> anyhow::Result<()> {
             term::summary(&r, &out.display().to_string());
             if let Some(u) = upload { send(&r, &u, key.as_deref(), yes).await?; }
         }
-        Cmd::Scan { domain, repos, hosts, ssh, no_ct, limit, data_years, upload, key, yes, out } => {
+        Cmd::Scan { domain, repos, images, hosts, ssh, no_ct, limit, data_years, upload, key, yes, out } => {
             term::header("scan");
             let mut eps = vec![];
             let mut engines = vec![];
@@ -234,9 +239,17 @@ async fn main() -> anyhow::Result<()> {
             for repo in &repos {
                 let t = Instant::now();
                 let (f, nfiles) = files::scan_dir(repo, "Repo");
-                let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32() };
+                let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32(), note: String::new() };
                 term::engine(&run);
                 findings.extend(f); engines.push(run);
+                let (tf, trun) = engines::theia("dir", &repo.display().to_string()).await;
+                term::engine(&trun);
+                findings.extend(tf); engines.push(trun);
+            }
+            for img in &images {
+                let (tf, trun) = engines::theia("image", img).await;
+                term::engine(&trun);
+                findings.extend(tf); engines.push(trun);
             }
             let r = build_report(&target, "scan", eps, findings, engines, notes, data_years);
             write_out(&r, &out)?;

@@ -55,6 +55,9 @@ cargo build --release
 
 Every run writes `rot8-report.html`, `rot8-report.json` and `rot8-cbom.json` to `rot8-out/`.
 
+**Optional engine:** install [cbomkit-theia](https://github.com/cbomkit/cbomkit-theia) (`go install github.com/cbomkit/cbomkit-theia@latest`)
+and Rot8 runs it on every repository and image you scan, merging its findings into the same locks.
+
 ---
 
 ## See it in action
@@ -71,6 +74,7 @@ Every run writes `rot8-report.html`, `rot8-report.json` and `rot8-cbom.json` to 
 |---|---|---|
 | **Outside view** | The domain's public hosts on port 443 (and SSH servers you name) | Whether each one already offers hybrid post-quantum key exchange, its TLS version, its fallback key exchange, its certificate, who serves it |
 | **Repositories** | Certificates and keys, nginx TLS configs, `sshd_config`, RSA and ECC use in Python, Go, Java, JS/TS, C#, Ruby, Rust, PHP | Every lock with the file and line, merged across copies |
+| **Container images** | Certificates, keys and crypto configs inside images, through [cbomkit-theia](https://github.com/cbomkit/cbomkit-theia) | Image locks in the same report; the OS trust store's public root CAs are counted and left out |
 | **Decision model** | Each lock, how long its data must stay secret, and the size of the fix | A priority (Rotate now, Next, Later, Vendor, Safe), the rules that fired, and the exact change |
 | **Outputs** | | An HTML report, JSON, and a CycloneDX 1.6 CBOM for your audit tools |
 
@@ -121,6 +125,7 @@ Identical results collapse into one row, so 30 hosts behind the same CDN read as
 | `rot8 check <domain> --ssh sftp.<domain>` | Also reads an SSH server's key-exchange list (no login) |
 | `rot8 check <domain> --host extra.<domain>` | Adds hosts you know about |
 | `rot8 scan --domain <domain> --repos ./code` | Outside view plus repositories |
+| `rot8 scan --images nginx:1.27-alpine` | Container images, through cbomkit-theia (pulls from the registry) |
 | `rot8 serve --port 8088` | The website and the dashboard (`/app`), locally |
 | `rot8 scan ... --upload <url> --key <key>` | Sends the inventory to a dashboard workspace, after asking |
 | `rot8 serve --bind 0.0.0.0 --data rot8.db` | Runs the website and dashboard for your team |
@@ -180,8 +185,7 @@ See [SECURITY.md](SECURITY.md) for responsible use and how to report a vulnerabi
 
 ## Roadmap
 
-- Engine wrappers: testssl.sh, sonar-cryptography and cbomkit-theia, merged into the same report
-- Container image scanning
+- More engines in the same report: testssl.sh (every TLS version and group offered) and sonar-cryptography (deeper source-code analysis)
 - Mail servers (SMTP STARTTLS) and VPN gateways
 - Owner verification (a DNS TXT record) for deeper checks: more ports and more names
 - Hosted dashboard at rot8.io with sign-in, team members, and data-lifetime questions per system

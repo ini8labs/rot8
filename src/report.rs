@@ -83,12 +83,14 @@ pub fn html(r: &Report, web: bool) -> String {
     let not_ready = r.endpoints.iter().filter(|e| e.error.is_none() && !e.pq).count();
     let vendor_only = r.endpoints.iter().filter(|e| e.error.is_none() && !e.pq && e.managed).count();
     let reachable = r.endpoints.iter().filter(|e| e.error.is_none()).count();
-    let verdict = if r.score >= 80 { "Ready" } else if r.score >= 50 { "On the way" } else { "Not ready yet" };
+    let verdict = if r.locks.is_empty() { "Nothing found" } else if r.score >= 80 { "Ready" } else if r.score >= 50 { "On the way" } else { "Not ready yet" };
     let lead = if r.mode == "check" {
         if reachable == 0 { "No public endpoint answered on port 443.".to_string() }
         else if not_ready == 0 { format!("All {reachable} public endpoints already offer hybrid post-quantum key exchange.") }
         else { format!("{not_ready} of {reachable} public endpoints use key exchange that a quantum computer could break later{}. Traffic recorded today could be read then.",
                        if vendor_only > 0 { format!(" ({vendor_only} of them run by a platform you would ask)") } else { String::new() }) }
+    } else if r.locks.is_empty() {
+        "No RSA or elliptic-curve locks were found in what was scanned.".to_string()
     } else {
         let quick = r.locks.iter().filter(|l| l.priority == Prio::Now && (l.fix == "Quick win" || l.fix == "Config change")).count();
         format!("{} locks need rotating now{}. {} findings merged into {} locks.", c.now, if quick > 0 { format!(", {quick} of them config changes") } else { String::new() }, r.findings, total)

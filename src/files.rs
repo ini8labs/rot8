@@ -81,9 +81,9 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
         for (label, der) in blocks {
             if label == "CERTIFICATE" {
                 let ci = crate::tls::cert_info(&der);
-                if ci.key == "unreadable" { continue; }
+                if ci.key == "unreadable" || crate::engines::is_trust_store(&path.display().to_string()) { continue; }
                 out.push(Finding {
-                    key: format!("cert:{}", ci.sha256), title: if ci.subject.is_empty() { name.clone() } else { ci.subject.clone() },
+                    key: format!("cert:{}|{}", ci.subject, ci.not_after), title: if ci.subject.is_empty() { name.clone() } else { ci.subject.clone() },
                     what: if ci.is_ca { format!("CA certificate, valid to {}", ci.not_after) } else { format!("Certificate, valid to {}", ci.not_after) },
                     algorithm: ci.key.clone(), place: place(kind, root, path, None, "Certificate file"), internet_facing: false,
                     class: Class::Certificate { is_ca: ci.is_ca, year: ci.not_after_year, quantum_safe: ci.quantum_safe }, extra: Some(format!("Issuer: {}", ci.issuer)),

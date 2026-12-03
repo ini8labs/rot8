@@ -185,7 +185,7 @@ pub fn counts(locks: &[Lock]) -> Counts {
 /// 0-100, the average over locks: Safe 100, Later 70, Vendor 50, Next 40; Rotate now scores by the
 /// size of the fix (config change 30, upgrade 15, code change 10, project or retire 0).
 pub fn score(locks: &[Lock]) -> u32 {
-    if locks.is_empty() { return 0; }
+    if locks.is_empty() { return 100; }
     let s: u32 = locks.iter().map(|l| match l.priority {
         Prio::Safe => 100, Prio::Later => 70, Prio::Vendor => 50, Prio::Next => 40,
         Prio::Now => match l.fix.as_str() { "Quick win" | "Config change" => 30, "Upgrade" => 15, "Code change" => 10, _ => 0 },

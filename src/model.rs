@@ -148,6 +148,8 @@ pub struct EngineRun {
     pub status: String,
     pub items: usize,
     pub secs: f32,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
