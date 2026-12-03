@@ -50,3 +50,7 @@ impl Live {
         let _ = tokio::time::timeout(Duration::from_secs(10), self.task).await;
     }
 }
+
+#[cfg(test)]
+#[path = "tests/progress.rs"]
+mod suite;

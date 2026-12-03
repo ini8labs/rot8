@@ -255,3 +255,7 @@ es.onmessage=m=>{{const e=JSON.parse(m.data);at=e.at||at;
 </script>"#, t = esc(&target), v = view);
     page_shell(&s.db, &ws, "Scans", &body).into_response()
 }
+
+#[cfg(test)]
+#[path = "tests/live.rs"]
+mod suite;

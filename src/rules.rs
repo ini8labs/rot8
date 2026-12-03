@@ -67,7 +67,7 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
         let mut places: Vec<Place> = vec![];
         for f in &fs { if !places.iter().any(|p| p.path == f.place.path) { places.push(f.place.clone()); } }
         let mut hits = vec![];
-        let (mut prio, mut fix, mut action);
+        let (mut prio, fix, action);
         match &lead.class {
             Class::TlsEndpoint { pq: false, managed: Some(p), .. } => {
                 hits.push(hit("R8", "Run by a platform: you cannot set its TLS key exchange", format!("Served by {p}"), "Sets: Vendor"));
@@ -301,3 +301,7 @@ mod tests {
         assert!(score(&locks) < 100);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rules.rs"]
+mod suite;

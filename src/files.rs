@@ -192,8 +192,8 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
         }
 
         // database connection strings in code, config and env files
-        if CODE_EXT.contains(&ext.as_str()) || ["yaml", "yml", "json", "toml", "ini", "properties", "conf", "env", "cfg", "tf"].contains(&ext.as_str()) || name.starts_with(".env") {
-            if text.contains("://") {
+        if (CODE_EXT.contains(&ext.as_str()) || ["yaml", "yml", "json", "toml", "ini", "properties", "conf", "env", "cfg", "tf"].contains(&ext.as_str()) || name.starts_with(".env"))
+            && text.contains("://") {
                 for (dbk, shown, tls, ln) in db_conns(&text) {
                     if tls { continue; }
                     out.push(Finding {
@@ -203,7 +203,6 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
                     });
                 }
             }
-        }
 
         // source code
         if CODE_EXT.contains(&ext.as_str()) {
@@ -247,3 +246,7 @@ mod tests {
         assert_eq!(super::db_kind_of_image("nginx:1.27"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/files.rs"]
+mod suite;

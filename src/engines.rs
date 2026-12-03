@@ -105,3 +105,7 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
     }
     (out, run)
 }
+
+#[cfg(test)]
+#[path = "tests/engines.rs"]
+mod suite;

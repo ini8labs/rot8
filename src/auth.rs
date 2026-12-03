@@ -95,14 +95,14 @@ fn same_origin(headers: &HeaderMap) -> bool {
     }
 }
 
-fn session_cookie(user_id: i64, db: &Db) -> String {
+pub(crate) fn session_cookie(user_id: i64, db: &Db) -> String {
     let t = token();
     db.lock().unwrap().execute("INSERT INTO sessions (token_hash, user_id, expires) VALUES (?1, ?2, ?3)", params![hash(&t), user_id, now() + SESSION_DAYS * 86400]).ok();
     format!("rot8_session={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}", SESSION_DAYS * 86400, if secure() { "; Secure" } else { "" })
 }
 
 /// Finds or creates the user. The very first user also takes over workspaces created before accounts existed.
-fn upsert_user(db: &Db, email: &str, name: &str, google_sub: Option<&str>) -> i64 {
+pub(crate) fn upsert_user(db: &Db, email: &str, name: &str, google_sub: Option<&str>) -> i64 {
     let email = email.trim().to_lowercase();
     let c = db.lock().unwrap();
     if let Ok(id) = c.query_row("SELECT id FROM users WHERE email = ?1", params![email], |r| r.get::<_, i64>(0)) {
@@ -271,9 +271,8 @@ fn percent_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 1 && i + 2 <= b.len() - 1 {
-            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) { out.push(v); i += 3; continue; }
-        }
+        if b[i] == b'%' && i + 2 < b.len() + 1 && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) { out.push(v); i += 3; continue; }
         out.push(b[i]);
         i += 1;
     }
@@ -394,3 +393,7 @@ pub fn ws_for_key(db: &Db, key: &str) -> Option<(i64, String)> {
     if r.is_some() { c.execute("UPDATE keys SET last_used = ?1 WHERE key_hash = ?2", params![now(), hash(key)]).ok(); }
     r
 }
+
+#[cfg(test)]
+#[path = "tests/auth.rs"]
+mod suite;

@@ -183,3 +183,7 @@ pub struct Report {
     pub engines: Vec<EngineRun>,
     pub notes: Vec<String>,
 }
+
+#[cfg(test)]
+#[path = "tests/model.rs"]
+mod suite;

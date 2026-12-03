@@ -61,3 +61,7 @@ pub async fn probe(host: &str, port: u16) -> Endpoint {
     ep.ms = t.elapsed().as_millis() as u64;
     ep
 }
+
+#[cfg(test)]
+#[path = "tests/ssh.rs"]
+mod suite;

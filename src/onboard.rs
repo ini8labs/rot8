@@ -181,3 +181,7 @@ pub async fn install_sh() -> Response {
 pub async fn k8s_yaml() -> Response {
     ([(header::CONTENT_TYPE, "application/yaml; charset=utf-8")], K8S_YAML.replace("__ROT8_URL__", &base_url())).into_response()
 }
+
+#[cfg(test)]
+#[path = "tests/onboard.rs"]
+mod suite;

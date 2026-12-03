@@ -158,3 +158,7 @@ pub fn on_event(v: &serde_json::Value) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "tests/term.rs"]
+mod suite;

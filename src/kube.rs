@@ -51,7 +51,7 @@ pub async fn discover() -> anyhow::Result<Found> {
         if let Some(ns) = p.pointer("/metadata/namespace").and_then(|n| n.as_str()) { nss.insert(ns.to_string()); }
         for key in ["containers", "initContainers"] {
             for ctr in p.pointer(&format!("/spec/{key}")).and_then(|x| x.as_array()).cloned().unwrap_or_default() {
-                if let Some(i) = ctr.get("image").and_then(|i| i.as_str()) { if !images.contains(&i.to_string()) { images.push(i.to_string()); } }
+                if let Some(i) = ctr.get("image").and_then(|i| i.as_str()) && !images.contains(&i.to_string()) { images.push(i.to_string()); }
             }
         }
     }
@@ -71,3 +71,7 @@ pub async fn discover() -> anyhow::Result<Found> {
     }
     Ok(Found { images, services, namespaces: nss.len() })
 }
+
+#[cfg(test)]
+#[path = "tests/kube.rs"]
+mod suite;

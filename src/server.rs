@@ -47,9 +47,8 @@ async fn check(Query(q): Query<Q>) -> Html<String> {
 }
 
 async fn run_check(app: &App, d: &str) -> anyhow::Result<Arc<crate::model::Report>> {
-    if let Some((t, r)) = app.cache.lock().unwrap().get(d) {
-        if t.elapsed() < Duration::from_secs(600) { return Ok(r.clone()); }
-    }
+    if let Some((t, r)) = app.cache.lock().unwrap().get(d)
+        && t.elapsed() < Duration::from_secs(600) { return Ok(r.clone()); }
     let _permit = app.sem.acquire().await?;
     let (eps, f, run, notes) = outside(d, &[], &[], true, 60).await;
     let r = Arc::new(build_report(d, "check", eps, f, vec![run], notes, None));
@@ -75,12 +74,17 @@ async fn api(State(app): State<App>, Query(q): Query<Q>) -> Response {
     }
 }
 
-pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
+/// The dashboard's state for a database file (created and migrated if needed).
+pub fn state(data: &str) -> anyhow::Result<crate::live::DashState> {
+    Ok(crate::live::DashState { db: crate::dash::open(data)?, live: Arc::new(Mutex::new(HashMap::new())) })
+}
+
+/// The whole web app (website, domain check, dashboard, accounts, agent API) for a given state.
+/// `run` serves it; tests drive it in memory with `tower::ServiceExt::oneshot`.
+pub fn router(state: crate::live::DashState) -> Router {
     use crate::dash;
     use axum::routing::post;
     let app = App { sem: Arc::new(Semaphore::new(2)), cache: Arc::new(Mutex::new(HashMap::new())) };
-    let db = dash::open(data)?;
-    let state = crate::live::DashState { db, live: Arc::new(Mutex::new(HashMap::new())) };
     let dashboard = Router::new()
         .route("/app", get(crate::onboard::home))
         .route("/signin", get(crate::auth::signin))
@@ -118,16 +122,24 @@ pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
         .route("/app/w/{view}/live/{id}/events", get(crate::live::stream))
         .route("/api/upload", post(dash::upload).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)))
         .with_state(state);
-    let router = Router::new()
+    Router::new()
         .route("/", get(|| async { Html(INDEX) }))
         .route("/check", get(check))
         .route("/assets/brands/{file}", get(crate::ui::serve_brand))
         .route("/report", get(report_page))
         .route("/api/check", get(api))
         .with_state(app)
-        .merge(dashboard);
+        .merge(dashboard)
+}
+
+pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
+    let router = router(state(data)?);
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     println!("\n  Rot8 website and dashboard on http://{}:{port}  (dashboard: /app, data: {data})  Ctrl+C to stop\n", if bind == "127.0.0.1" { "localhost" } else { bind });
     axum::serve(listener, router).await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/server.rs"]
+mod suite;

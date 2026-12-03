@@ -230,3 +230,7 @@ pub fn cert_info(der: &[u8]) -> CertInfo {
         GeneralName::DNSName(n) => Some(n.to_lowercase()), _ => None }).collect()).unwrap_or_default();
     CertInfo { subject: cn(c.subject()), issuer: cn(c.issuer()), key, sig, not_after, not_after_year: dt.year(), is_ca, sha256: sha, quantum_safe, sans }
 }
+
+#[cfg(test)]
+#[path = "tests/tls.rs"]
+mod suite;

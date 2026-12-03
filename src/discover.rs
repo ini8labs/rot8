@@ -136,12 +136,11 @@ async fn site_links(domain: &str) -> Vec<String> {
         for s in src_re.captures_iter(&body).take(6) {
             let Ok(u) = final_url.join(&s[1]) else { continue };
             if !u.host_str().map(|h| under(h, domain)).unwrap_or(false) { continue; }
-            if let Ok(js) = c.get(u).timeout(Duration::from_secs(10)).send().await {
-                if let Ok(t) = js.text().await {
+            if let Ok(js) = c.get(u).timeout(Duration::from_secs(10)).send().await
+                && let Ok(t) = js.text().await {
                     let t: String = t.chars().take(4_000_000).collect();
                     out.extend(host_re.captures_iter(&t).map(|m| m[1].to_lowercase()));
                 }
-            }
         }
     }
     out
@@ -278,3 +277,7 @@ mod tests {
         assert_eq!(provider(None, &["192.0.2.10".parse().unwrap()]), None);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/discover.rs"]
+mod suite;

@@ -146,7 +146,7 @@ pub fn html(r: &Report, web: bool) -> String {
     let nav = if web {
         r#"<div style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn" href="/">Check another domain</a><a class="btn dark" href="/#review">Book a readiness review</a></div>"#.to_string()
     } else {
-        format!("<span class=\"muted\" style=\"font-size:13px\">Rot8 0.1 · by INI8 Labs</span>")
+        "<span class=\"muted\" style=\"font-size:13px\">Rot8 0.1 · by INI8 Labs</span>".to_string()
     };
     write!(s, r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Rot8 · {t}</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Inter+Tight:wght@600&family=JetBrains+Mono:wght@400;500;600&display=swap">
@@ -258,3 +258,7 @@ pub fn cbom(r: &Report) -> serde_json::Value {
                         "component": {"type": "application", "name": r.target}},
            "components": comps})
 }
+
+#[cfg(test)]
+#[path = "tests/report.rs"]
+mod suite;

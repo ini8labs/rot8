@@ -216,3 +216,7 @@ mod tests {
         assert_eq!(n.capable, Some(false));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/imageinfo.rs"]
+mod suite;

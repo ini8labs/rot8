@@ -427,3 +427,7 @@ pub async fn cbom(State(db): State<Db>, user: crate::auth::User, Path(view): Pat
         None => (StatusCode::NOT_FOUND, "No scans yet").into_response(),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/dash.rs"]
+mod suite;

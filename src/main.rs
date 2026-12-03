@@ -17,6 +17,8 @@ mod ssh;
 mod term;
 mod tls;
 mod ui;
+#[cfg(test)]
+mod testkit;
 
 use clap::{Parser, Subcommand};
 use model::*;
@@ -245,9 +247,8 @@ fn config_path() -> PathBuf {
 
 fn connected() -> Option<(String, String, String)> {
     // containers, Kubernetes and CI: ROT8_URL + ROT8_KEY (set by whoever runs the agent)
-    if let (Ok(u), Ok(k)) = (std::env::var("ROT8_URL"), std::env::var("ROT8_KEY")) {
-        if !u.is_empty() && !k.is_empty() { return Some((u.trim_end_matches('/').to_string(), k, String::new())); }
-    }
+    if let (Ok(u), Ok(k)) = (std::env::var("ROT8_URL"), std::env::var("ROT8_KEY"))
+        && !u.is_empty() && !k.is_empty() { return Some((u.trim_end_matches('/').to_string(), k, String::new())); }
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config_path()).ok()?).ok()?;
     Some((v.get("url")?.as_str()?.to_string(), v.get("key")?.as_str()?.to_string(), v.get("workspace")?.as_str().unwrap_or("").to_string()))
 }
@@ -558,3 +559,7 @@ mod tests {
         assert!(super::parse_db("http://x").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/main.rs"]
+mod suite;

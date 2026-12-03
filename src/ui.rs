@@ -97,3 +97,7 @@ pub fn provider_logo(p: &str) -> Option<&'static str> {
 pub fn place_icon(kind: &str) -> &'static str {
     match kind { "Outside" => "globe", "Image" => "container", "Config" => "file-code-2", "Repo" => "folder-git-2", "Database" => "database", _ => "code" }
 }
+
+#[cfg(test)]
+#[path = "tests/ui.rs"]
+mod suite;
