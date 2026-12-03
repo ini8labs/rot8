@@ -180,7 +180,6 @@ async fn output_path_that_is_a_file_fails() {
 }
 
 #[tokio::test]
-#[ignore = "BUG: term.rs prints ANSI colour codes even when NO_COLOR is set (it only turns off the live view)"]
 async fn no_color_output_has_no_escape_codes() {
     let sb = Sandbox::new();
     let r = sb.run(&["scan", "--repos", demo_repo().to_str().unwrap(), "--out", sb.path("out").to_str().unwrap(), "--no-upload"]).await;

@@ -318,7 +318,6 @@ async fn unknown_workspace_is_not_found() {
 }
 
 #[tokio::test]
-#[ignore = "BUG: POST /app/new (dash::create) has no Origin check, so another site can create workspaces"]
 async fn creating_a_workspace_from_another_site_is_refused() {
     let t = TestApp::new();
     let (_, c) = t.user("ada@example.org");

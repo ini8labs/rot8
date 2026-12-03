@@ -282,6 +282,18 @@ fn malformed_mysql_greetings_are_not_mysql() {
 }
 
 #[test]
+fn another_services_banner_on_a_mysql_port_is_not_a_plaintext_mysql() {
+    // long enough to reach the capability bytes, which are zero: read as MySQL it would be "TLS is not enabled" (D1)
+    let mut g = b"SSH-2.0-OpenSSH_9.6\0".to_vec();
+    g.extend_from_slice(&[0; 4 + 8 + 1 + 2]);
+    assert_eq!(mysql_ssl_request([0; 4], &g).unwrap_err().to_string(), "not a MySQL server");
+    g[0] = 9; // protocol 9 (MySQL 3.20 and older) has a different greeting layout
+    assert_eq!(mysql_ssl_request([0; 4], &g).unwrap_err().to_string(), "not a MySQL server");
+    g[0] = 10;
+    assert_eq!(mysql_ssl_request([0; 4], &g).unwrap_err().to_string(), NO_TLS, "the same bytes as a protocol 10 greeting");
+}
+
+#[test]
 fn mysql_packet_length_must_be_between_1_and_65535() {
     assert_eq!(mysql_len([0, 0, 0, 0]).unwrap_err().to_string(), "not a MySQL server");
     assert_eq!(mysql_len([1, 0, 0, 9]).unwrap(), 1, "the sequence byte is not part of the length");

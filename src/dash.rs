@@ -165,7 +165,8 @@ pub struct NewWs {
     name: String,
 }
 
-pub async fn create(State(db): State<Db>, user: crate::auth::User, Form(f): Form<NewWs>) -> Response {
+pub async fn create(State(db): State<Db>, user: crate::auth::User, headers: HeaderMap, Form(f): Form<NewWs>) -> Response {
+    if !crate::auth::same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
     let name: String = f.name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
     if name.is_empty() { return Redirect::to("/app").into_response(); }
     let (key, view) = (format!("r8k_{}", token()), token());
@@ -306,7 +307,7 @@ pub async fn scan_lock(State(db): State<Db>, user: crate::auth::User, Path((view
 
 fn lock_page(ws: &Ws, l: &Lock, back: &str, back_label: &str, nlocks: usize, nscans: usize) -> Response {
     let rule_icon = |r: &str| match r { "R1" | "R2" => "globe", "M1" => "hourglass", "F2" => "zap", "R4" => "shield-check", "R5" => "code", "R6" | "R7" | "S1" => "key-round",
-        "R8" => "building-2", "R9" => "shield-check", "R10" => "arrow-up-right", "R11" => "container", _ => "info" };
+        "R8" => "building-2", "R9" => "shield-check", "R10" => "arrow-up-right", "R11" => "container", "D1" | "D2" | "D3" => "database", _ => "info" };
     let hits = l.hits.iter().map(|h| format!("<div class=\"top\" style=\"grid-template-columns:36px 44px minmax(0,1fr) auto\"><span style=\"width:36px;height:36px;border-radius:10px;background:var(--ground);border:1px solid var(--line);display:flex;align-items:center;justify-content:center\">{}</span><span class=\"mono\" style=\"color:#1d4ed8;font-weight:600\">{}</span><div><b style=\"font-size:14px;color:var(--ink)\">{}</b><div style=\"font-size:13px;color:var(--body);margin-top:3px\">{}</div></div><span class=\"muted\" style=\"font-size:12.5px\">{}</span></div>",
         crate::ui::icon(rule_icon(&h.rule), 17, "#0a1033"), esc(&h.rule), esc(&h.title), esc(&h.detail), esc(&h.effect))).collect::<String>();
     let places = l.places.iter().map(|p| format!("<div style=\"padding:12px 0;border-top:1px solid var(--line2)\"><b style=\"font-size:13.5px;color:var(--ink);display:flex;align-items:center;gap:7px\">{}{}</b><div class=\"mono\" style=\"margin-top:4px;font-size:12px;word-break:break-all\">{}</div><div class=\"muted\" style=\"font-size:12px;margin-top:3px\">{}</div></div>",
@@ -337,6 +338,9 @@ pub async fn rules(State(db): State<Db>, user: crate::auth::User, Path(view): Pa
         ("R6", "RSA or ECC signatures in code", "Later"), ("R7", "Short-lived tokens or certificate signatures on RSA or ECC", "Later"),
         ("R8", "Run by a platform or vendor you cannot configure", "Vendor · ask them"), ("R9", "Hybrid post-quantum key exchange already on", "Safe"),
         ("R10", "TLS 1.2 or older, or RSA key transport", "One level up · upgrade"),
+        ("D1", "A database accepts connections without TLS", "Rotate now · config change"),
+        ("D2", "A database offers TLS but not hybrid post-quantum key exchange", "Next · upgrade"),
+        ("D3", "A connection string does not require TLS (sslmode=disable, redis://)", "Next · config change"),
         ("R11", "An image's TLS library cannot offer hybrid post-quantum key exchange (OpenSSL older than 3.5)", "Next · upgrade the base image"), ("M1", "Records how long the data must stay secret", "Raises or keeps"),
         ("F2", "The fix is a config change found in your repository", "Quick win"), ("S1", "A private key is committed to a repository", "Next")]
         .iter().map(|(id, when, then)| format!("<tr><td><span class=\"mono\" style=\"color:#1d4ed8;font-weight:600\">{id}</span></td><td style=\"font-size:14px;color:var(--text)\">{when}</td><td>{then}</td><td><b style=\"color:var(--ink)\">{}</b></td></tr>", fired(id))).collect::<String>();

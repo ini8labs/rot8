@@ -123,7 +123,6 @@ async fn postgres_with_tls_is_reached_through_the_ssl_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "BUG: tls.rs prelude() treats any SSLRequest answer other than 'S' (for example a TLS alert record) as 'TLS is not enabled', so a TLS-only service is reported as a plaintext PostgreSQL and ranked Rotate now; only 'N' means no TLS"]
 async fn a_tls_server_on_a_postgres_port_without_the_ssl_handshake_is_not_mistaken_for_plaintext() {
     // the server speaks TLS at once and answers the 8-byte SSLRequest with a TLS alert, not 'N':
     // that is not "PostgreSQL without TLS" (D1, rotate now) but a wrong or unknown service

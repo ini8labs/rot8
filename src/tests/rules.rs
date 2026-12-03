@@ -1094,7 +1094,6 @@ fn documented_planning_year_and_assumed_lifetime_match_the_code() {
 }
 
 #[tokio::test]
-#[ignore = "BUG: the dashboard's Decision model page (dash.rs rules) has no rows for D1, D2 and D3, which docs/decision-model.md lists"]
 async fn dashboard_rules_page_lists_every_documented_rule() {
     let t = crate::testkit::TestApp::new();
     let (uid, cookie) = t.user("owner@example.com");

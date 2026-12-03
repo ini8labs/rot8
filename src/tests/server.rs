@@ -103,7 +103,6 @@ async fn check_with_a_valid_domain_embeds_it_json_escaped() {
 }
 
 #[test]
-#[ignore = "BUG: discover::valid_domain accepts IPv4 literals (all-numeric TLD), so /check and /report probe raw and internal addresses"]
 fn check_rejects_ip_address_literals() {
     for ip in ["192.0.2.1", "10.0.0.1", "127.0.0.1", "https://169.254.169.254/latest"] {
         let html = check_page(ip).0;

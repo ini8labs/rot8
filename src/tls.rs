@@ -111,11 +111,13 @@ fn mysql_len(h: [u8; 4]) -> anyhow::Result<usize> {
 
 /// Reads the server greeting `g` (sent with header `h`) and builds the client's SSL request packet:
 /// header, then capabilities, max packet size, character set and 23 zero bytes.
+/// Only a protocol 10 greeting (every MySQL and MariaDB since 3.21) is read for capabilities, so
+/// another service's banner is "not a MySQL server" rather than a plaintext database.
 fn mysql_ssl_request(h: [u8; 4], g: &[u8]) -> anyhow::Result<Vec<u8>> {
     match g.first() {
-        None => anyhow::bail!("not a MySQL server"),
         Some(0xff) => anyhow::bail!("the server refused the connection"),
-        Some(_) => {}
+        Some(10) => {}
+        _ => anyhow::bail!("not a MySQL server"),
     }
     // protocol version, server version (NUL-terminated), connection id (4), auth data (8), filler (1), capabilities (2)
     let i = 1 + g[1..].iter().position(|b| *b == 0).ok_or_else(|| anyhow::anyhow!("not a MySQL server"))? + 1 + 4 + 8 + 1;
