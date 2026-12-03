@@ -13,20 +13,20 @@ pub fn logo(h: u32) -> String {
     LOGO.replacen("<svg ", &format!("<svg height=\"{h}\" role=\"img\" aria-label=\"Rot8\" style=\"display:block\" "), 1)
 }
 
-fn pill(p: Prio, text: Option<&str>) -> String {
+pub fn pill(p: Prio, text: Option<&str>) -> String {
     let (cls, icon) = match p {
         Prio::Now => ("now", "↻"), Prio::Next => ("next", "◷"), Prio::Later => ("later", "⧗"), Prio::Vendor => ("later", "▣"), Prio::Safe => ("safe", "✓"),
     };
     format!("<span class=\"pill {cls}\"><span aria-hidden=\"true\">{icon}</span>{}</span>", esc(text.unwrap_or(p.label())))
 }
 
-fn fix_tag(f: &str) -> String {
+pub fn fix_tag(f: &str) -> String {
     if f == "—" { return "<span class=\"muted\">—</span>".into(); }
     let cls = if f == "Quick win" { "fix quick" } else { "fix" };
     format!("<span class=\"{cls}\">{}</span>", esc(f))
 }
 
-fn ring(v: u32) -> String {
+pub fn ring(v: u32) -> String {
     let (size, sw) = (140.0f32, 12.0f32);
     let r = (size - sw) / 2.0;
     let c = 2.0 * std::f32::consts::PI * r;
@@ -37,7 +37,7 @@ fn ring(v: u32) -> String {
 <div class="ringv"><b>{v}</b><span>/ 100</span></div></div>"##, h = size / 2.0, d = c * v as f32 / 100.0)
 }
 
-const CSS: &str = r#"
+pub const CSS: &str = r#"
 :root{--ink:#0a1033;--text:#1d2440;--body:#475069;--muted:#606781;--line:#e6e8f0;--line2:#f0f2f7;--ground:#f7f8fb;--blue:#2563eb;--night:#070b24}
 *{box-sizing:border-box}body{font-variant-ligatures:no-contextual;font-feature-settings:'calt' 0;margin:0;background:var(--ground);font-family:Inter,system-ui,-apple-system,sans-serif;color:var(--text)}
 a{color:var(--blue);text-decoration:none}

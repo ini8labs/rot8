@@ -1,7 +1,7 @@
 //! Shared types: what a probe or a file scan finds, and the ranked locks the report shows.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Prio {
     Now,
     Next,
@@ -30,7 +30,7 @@ impl Prio {
 }
 
 /// Where a lock was seen. kind: Outside | Code | Config | Key | Cert
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Place {
     pub kind: String,
     pub path: String,
@@ -38,7 +38,7 @@ pub struct Place {
 }
 
 /// One rule of the decision model that fired for a lock.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Hit {
     pub rule: String,
     pub title: String,
@@ -46,7 +46,7 @@ pub struct Hit {
     pub effect: String,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CertInfo {
     pub subject: String,
     pub issuer: String,
@@ -61,7 +61,7 @@ pub struct CertInfo {
 }
 
 /// Result of probing one public endpoint (TLS on 443 or SSH on 22).
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Endpoint {
     pub host: String,
     pub port: u16,
@@ -114,7 +114,7 @@ pub enum Class {
     CodeToken,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Lock {
     pub id: String,
     pub rank: usize,
@@ -132,7 +132,7 @@ pub struct Lock {
     pub extra: Option<String>,
 }
 
-#[derive(Serialize, Debug, Default, Clone)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct Counts {
     pub now: usize,
     pub next: usize,
@@ -141,7 +141,7 @@ pub struct Counts {
     pub safe: usize,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct EngineRun {
     pub name: String,
     pub what: String,
@@ -150,7 +150,7 @@ pub struct EngineRun {
     pub secs: f32,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Report {
     pub target: String,
     pub when: String,

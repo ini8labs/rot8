@@ -75,16 +75,32 @@ async fn api(State(app): State<App>, Query(q): Query<Q>) -> Response {
     }
 }
 
-pub async fn run(port: u16) -> anyhow::Result<()> {
+pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
+    use crate::dash;
+    use axum::routing::post;
     let app = App { sem: Arc::new(Semaphore::new(2)), cache: Arc::new(Mutex::new(HashMap::new())) };
+    let db = dash::open(data)?;
+    let dashboard = Router::new()
+        .route("/app", get(dash::home))
+        .route("/app/new", post(dash::create))
+        .route("/app/w/{view}", get(dash::overview))
+        .route("/app/w/{view}/locks", get(dash::locks))
+        .route("/app/w/{view}/lock/{idx}", get(dash::lock))
+        .route("/app/w/{view}/rules", get(dash::rules))
+        .route("/app/w/{view}/scans", get(dash::scan_list))
+        .route("/app/w/{view}/upload", get(dash::upload_page))
+        .route("/app/w/{view}/cbom", get(dash::cbom))
+        .route("/api/upload", post(dash::upload).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)))
+        .with_state(db);
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
         .route("/check", get(check))
         .route("/report", get(report_page))
         .route("/api/check", get(api))
-        .with_state(app);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    println!("\n  Rot8 website running on http://localhost:{port}  (Ctrl+C to stop)\n");
+        .with_state(app)
+        .merge(dashboard);
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    println!("\n  Rot8 website and dashboard on http://{}:{port}  (dashboard: /app, data: {data})  Ctrl+C to stop\n", if bind == "127.0.0.1" { "localhost" } else { bind });
     axum::serve(listener, router).await?;
     Ok(())
 }

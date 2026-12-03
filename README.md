@@ -50,7 +50,7 @@ cargo build --release
 
 ./target/release/rot8 check example.com                    # outside view of a domain
 ./target/release/rot8 scan --repos examples/demo-repo      # inside view of a repository
-./target/release/rot8 serve                                # the website, on http://localhost:8088
+./target/release/rot8 serve                                # website + dashboard, on http://localhost:8088
 ```
 
 Every run writes `rot8-report.html`, `rot8-report.json` and `rot8-cbom.json` to `rot8-out/`.
@@ -121,7 +121,9 @@ Identical results collapse into one row, so 30 hosts behind the same CDN read as
 | `rot8 check <domain> --ssh sftp.<domain>` | Also reads an SSH server's key-exchange list (no login) |
 | `rot8 check <domain> --host extra.<domain>` | Adds hosts you know about |
 | `rot8 scan --domain <domain> --repos ./code` | Outside view plus repositories |
-| `rot8 serve --port 8088` | The website, locally |
+| `rot8 serve --port 8088` | The website and the dashboard (`/app`), locally |
+| `rot8 scan ... --upload <url> --key <key>` | Sends the inventory to a dashboard workspace, after asking |
+| `rot8 serve --bind 0.0.0.0 --data rot8.db` | Runs the website and dashboard for your team |
 
 Options: `--data-years N` (how long the protected data must stay secret; unanswered means 10, the worst
 case), `--limit N` (most hosts to check, default 100), `--no-ct` (skip public sources), `--out DIR`.
@@ -142,6 +144,28 @@ to `127.0.0.1`, runs at most two checks at a time and caches results for ten min
   <img src="docs/images/website.png" alt="The Rot8 website: Find every lock a quantum computer will break, with a domain box and a Check readiness button" width="900">
 </p>
 
+## The dashboard
+
+`rot8 serve` also runs the dashboard at `/app`. Create a workspace, copy its upload key, and add
+`--upload` to any scan:
+
+```bash
+rot8 scan --domain yourcompany.com --repos ./code --upload http://localhost:8088 --key r8k_...
+```
+
+The scanner shows what it will send and asks first. Code snippets are removed before upload and keys
+are never part of a report. The dashboard keeps every scan in one SQLite file and shows:
+
+- **Overview:** readiness and its trend between scans, locks by priority, the locks to rotate now
+- **Locks:** every lock, filterable by priority, with where it was found and the fix
+- **One lock:** the rules that fired, every place it was seen, and the inputs to the decision
+- **Decision model:** the rules, with how many locks each one hit in the latest scan
+- **Scans:** the history, and a CycloneDX CBOM download
+
+<p align="center">
+  <img src="docs/images/dashboard.png" alt="The Rot8 dashboard overview: readiness score 62 with a trend from 54, nine locks by priority, and the one lock to rotate now" width="900">
+</p>
+
 ---
 
 ## Privacy
@@ -149,8 +173,8 @@ to `127.0.0.1`, runs at most two checks at a time and caches results for ten min
 - `rot8 check` makes the same connections a browser makes: TLS handshakes on port 443. No data is sent
   and certificates are inspected, not trusted.
 - `rot8 scan` reads files on your machine. Nothing leaves it.
-- No telemetry. A future dashboard upload will be opt-in and will send only the inventory (algorithms,
-  key sizes, hostnames, file paths), never keys or code.
+- No telemetry. Dashboard upload is opt-in, asks before sending, and sends only the inventory
+  (algorithms, key sizes, hostnames, file paths, rules), never keys or code.
 
 See [SECURITY.md](SECURITY.md) for responsible use and how to report a vulnerability.
 
@@ -160,7 +184,7 @@ See [SECURITY.md](SECURITY.md) for responsible use and how to report a vulnerabi
 - Container image scanning
 - Mail servers (SMTP STARTTLS) and VPN gateways
 - Owner verification (a DNS TXT record) for deeper checks: more ports and more names
-- A hosted dashboard with opt-in upload, history between scans, and data-lifetime questions per system
+- Hosted dashboard at rot8.io with sign-in, team members, and data-lifetime questions per system
 
 ## Contributing
 

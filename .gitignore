@@ -2,3 +2,4 @@
 rot8-out/
 *.key
 .DS_Store
+rot8-data.db

@@ -1,4 +1,5 @@
 //! rot8: find every RSA and elliptic-curve lock, rank it, and say how to rotate it.
+mod dash;
 mod discover;
 mod files;
 mod model;
@@ -41,6 +42,15 @@ enum Cmd {
         /// How many years the protected data must stay secret (unanswered = assume 10)
         #[arg(long)]
         data_years: Option<f32>,
+        /// Upload the inventory to a Rot8 dashboard (asks first; sends no keys and no code)
+        #[arg(long)]
+        upload: Option<String>,
+        /// Workspace upload key for --upload
+        #[arg(long)]
+        key: Option<String>,
+        /// Upload without asking
+        #[arg(long)]
+        yes: bool,
         #[arg(long, default_value = "rot8-out")]
         out: PathBuf,
     },
@@ -60,6 +70,15 @@ enum Cmd {
         limit: usize,
         #[arg(long)]
         data_years: Option<f32>,
+        /// Upload the inventory to a Rot8 dashboard (asks first; sends no keys and no code)
+        #[arg(long)]
+        upload: Option<String>,
+        /// Workspace upload key for --upload
+        #[arg(long)]
+        key: Option<String>,
+        /// Upload without asking
+        #[arg(long)]
+        yes: bool,
         #[arg(long, default_value = "rot8-out")]
         out: PathBuf,
     },
@@ -67,6 +86,12 @@ enum Cmd {
     Serve {
         #[arg(long, default_value_t = 8088)]
         port: u16,
+        /// Address to listen on (127.0.0.1 keeps it on this machine)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// SQLite file for dashboard workspaces and uploaded scans
+        #[arg(long, default_value = "rot8-data.db")]
+        data: String,
     },
 }
 
@@ -152,11 +177,35 @@ fn write_out(r: &Report, out: &PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Opt-in upload of the inventory. Code snippets are removed first; keys are never in a report.
+async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool) -> anyhow::Result<()> {
+    let key = key.ok_or_else(|| anyhow::anyhow!("--upload needs --key (your workspace upload key)"))?;
+    let mut r = r.clone();
+    for l in r.locks.iter_mut() { if l.id.starts_with("code:") { l.extra = None; } }
+    println!("  Upload to {url}: {} locks and {} endpoints. Algorithms, key sizes, hostnames, file paths and rules. No keys, no code.", r.locks.len(), r.endpoints.len());
+    if !yes {
+        use std::io::Write;
+        print!("  Send it? [y/N] ");
+        std::io::stdout().flush().ok();
+        let mut a = String::new();
+        std::io::stdin().read_line(&mut a)?;
+        if !a.trim().eq_ignore_ascii_case("y") { println!("  Not sent.\n"); return Ok(()); }
+    }
+    let base = url.trim_end_matches('/');
+    let res = reqwest::Client::new().post(format!("{base}/api/upload")).bearer_auth(key).json(&r).send().await?;
+    let v: serde_json::Value = res.json().await.unwrap_or_default();
+    match v.get("dashboard").and_then(|d| d.as_str()) {
+        Some(d) => println!("  Uploaded. Dashboard: {base}{d}\n"),
+        None => println!("  Upload failed: {}\n", v.get("error").and_then(|e| e.as_str()).unwrap_or("no answer")),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     match Cli::parse().cmd {
-        Cmd::Check { domain, hosts, ssh, no_ct, limit, data_years, out } => {
+        Cmd::Check { domain, hosts, ssh, no_ct, limit, data_years, upload, key, yes, out } => {
             let d = discover::clean(&domain);
             anyhow::ensure!(discover::valid_domain(&d), "not a domain: {domain}");
             term::header("check");
@@ -165,8 +214,9 @@ async fn main() -> anyhow::Result<()> {
             let r = build_report(&d, "check", eps, f, vec![run], notes, data_years);
             write_out(&r, &out)?;
             term::summary(&r, &out.display().to_string());
+            if let Some(u) = upload { send(&r, &u, key.as_deref(), yes).await?; }
         }
-        Cmd::Scan { domain, repos, hosts, ssh, no_ct, limit, data_years, out } => {
+        Cmd::Scan { domain, repos, hosts, ssh, no_ct, limit, data_years, upload, key, yes, out } => {
             term::header("scan");
             let mut eps = vec![];
             let mut engines = vec![];
@@ -191,8 +241,9 @@ async fn main() -> anyhow::Result<()> {
             let r = build_report(&target, "scan", eps, findings, engines, notes, data_years);
             write_out(&r, &out)?;
             term::summary(&r, &out.display().to_string());
+            if let Some(u) = upload { send(&r, &u, key.as_deref(), yes).await?; }
         }
-        Cmd::Serve { port } => server::run(port).await?,
+        Cmd::Serve { port, bind, data } => server::run(port, &bind, &data).await?,
     }
     Ok(())
 }
