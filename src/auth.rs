@@ -26,7 +26,16 @@ fn token() -> String { hex::encode(rand::random::<[u8; 32]>()) }
 pub fn hash(t: &str) -> String { hex::encode(Sha256::digest(t.as_bytes())) }
 pub fn base_url() -> String { std::env::var("ROT8_BASE_URL").unwrap_or_else(|_| "http://localhost:8088".into()).trim_end_matches('/').to_string() }
 fn secure() -> bool { base_url().starts_with("https://") }
-fn is_local() -> bool { let b = base_url(); b.contains("://localhost") || b.contains("://127.0.0.1") }
+fn is_local() -> bool { local_url(&base_url()) }
+
+/// An http(s) address on this machine: the host is exactly localhost or 127.0.0.1 (any port).
+/// A prefix test would also match http://localhost.example.com.
+fn local_url(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("http://").or_else(|| u.strip_prefix("https://")) else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.rsplit_once(':') { Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h, _ => authority };
+    host == "localhost" || host == "127.0.0.1"
+}
 fn google() -> Option<(String, String)> {
     Some((std::env::var("ROT8_GOOGLE_CLIENT_ID").ok().filter(|s| !s.is_empty())?, std::env::var("ROT8_GOOGLE_CLIENT_SECRET").ok().filter(|s| !s.is_empty())?))
 }
@@ -82,23 +91,35 @@ fn urlenc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// Only same-site relative paths are allowed as post-sign-in destinations.
+/// Only same-site relative paths are allowed as post-sign-in destinations, in visible ASCII only:
+/// browsers drop tabs and newlines from a Location, so "/\t/evil.example" would turn into
+/// "//evil.example", and other bytes cannot go in a Location header at all (the redirect would fail).
 fn safe_next(n: &str) -> String {
-    if n.starts_with('/') && !n.starts_with("//") && !n.contains('\\') { n.to_string() } else { "/app".into() }
+    if n.starts_with('/') && !n.starts_with("//") && !n.contains('\\') && n.bytes().all(|b| (0x20..0x7f).contains(&b)) { n.to_string() } else { "/app".into() }
 }
 
-/// POSTs must come from our own pages (the session cookie is also SameSite=Lax).
-fn same_origin(headers: &HeaderMap) -> bool {
-    match headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
+/// POSTs must come from our own pages (the session cookie is also SameSite=Lax). No Origin header
+/// (not a browser form) passes; an Origin that cannot be read does not.
+pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
+    match headers.get(header::ORIGIN) {
         None => true,
-        Some(o) => o == base_url() || (is_local() && (o.starts_with("http://localhost") || o.starts_with("http://127.0.0.1"))),
+        Some(o) => o.to_str().is_ok_and(|o| origin_ok(o, &base_url())),
     }
+}
+
+/// An Origin is ours: exactly the public address, or, when that address is local, any http page on this machine.
+fn origin_ok(origin: &str, base: &str) -> bool {
+    origin == base || (local_url(base) && origin.starts_with("http://") && local_url(origin))
 }
 
 pub(crate) fn session_cookie(user_id: i64, db: &Db) -> String {
     let t = token();
     db.lock().unwrap().execute("INSERT INTO sessions (token_hash, user_id, expires) VALUES (?1, ?2, ?3)", params![hash(&t), user_id, now() + SESSION_DAYS * 86400]).ok();
-    format!("rot8_session={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}", SESSION_DAYS * 86400, if secure() { "; Secure" } else { "" })
+    session_cookie_header(&t, secure())
+}
+
+fn session_cookie_header(t: &str, secure: bool) -> String {
+    format!("rot8_session={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}", SESSION_DAYS * 86400, if secure { "; Secure" } else { "" })
 }
 
 /// Finds or creates the user. The very first user also takes over workspaces created before accounts existed.
@@ -185,14 +206,20 @@ pub async fn email_start(State(db): State<Db>, headers: HeaderMap, Form(f): Form
     db.lock().unwrap().execute("INSERT INTO magic (token_hash, email, next, expires) VALUES (?1, ?2, ?3, ?4)", params![hash(&t), email, next, now() + 900]).ok();
     let link = format!("{}/auth/email/verify?token={t}", base_url());
     let sent = send_mail(&email, &link).await;
-    let dev = match &sent {
-        Ok(true) => String::new(),
-        _ if is_local() => format!(r#"<div class="devlink"><b>Local mode:</b> no email service is configured, so here is the link that would have been sent:<br><a href="{l}">{l}</a></div>"#, l = esc(&link)),
-        Err(e) => { eprintln!("  sign-in email to {email} failed: {e}"); r#"<div class="devlink" style="background:#fef3f2;color:#b42318">The email could not be sent. Please try again in a minute.</div>"#.into() }
-        Ok(false) => r#"<div class="devlink" style="background:#fef3f2;color:#b42318">Email sign-in is not set up on this server yet.</div>"#.into(),
-    };
+    let dev = mail_notice(&sent, is_local(), &email, &link);
     auth_page("Check your email", &format!(r#"<h1>Check your email</h1><p>We sent a sign-in link to <b style="color:var(--ink)">{e}</b>. It works once and expires in 15 minutes.</p>{dev}
 <p class="fine"><a href="/signin">Use a different address</a></p>"#, e = esc(&email))).into_response()
+}
+
+/// What the "Check your email" page adds after sending: nothing when the email went out; the link
+/// itself only on a local address (development); otherwise why no email will arrive.
+fn mail_notice(sent: &anyhow::Result<bool>, local: bool, email: &str, link: &str) -> String {
+    match sent {
+        Ok(true) => String::new(),
+        _ if local => format!(r#"<div class="devlink"><b>Local mode:</b> no email service is configured, so here is the link that would have been sent:<br><a href="{l}">{l}</a></div>"#, l = esc(link)),
+        Err(e) => { eprintln!("  sign-in email to {email} failed: {e}"); r#"<div class="devlink" style="background:#fef3f2;color:#b42318">The email could not be sent. Please try again in a minute.</div>"#.into() }
+        Ok(false) => r#"<div class="devlink" style="background:#fef3f2;color:#b42318">Email sign-in is not set up on this server yet.</div>"#.into(),
+    }
 }
 
 /// Sends the sign-in email through Resend. Ok(false) when no email service is configured.
@@ -215,10 +242,15 @@ pub struct TokenQ {
 }
 
 pub async fn email_verify(State(db): State<Db>, Query(q): Query<TokenQ>) -> Response {
-    let row: Option<(String, String)> = db.lock().unwrap().query_row("SELECT email, next FROM magic WHERE token_hash = ?1 AND used = 0 AND expires > ?2",
-        params![hash(&q.token), now()], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
+    // look up and spend the link under one lock, so two clicks at once cannot both sign in
+    let row: Option<(String, String)> = {
+        let c = db.lock().unwrap();
+        let row = c.query_row("SELECT email, next FROM magic WHERE token_hash = ?1 AND used = 0 AND expires > ?2",
+            params![hash(&q.token), now()], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
+        if row.is_some() { c.execute("UPDATE magic SET used = 1 WHERE token_hash = ?1", params![hash(&q.token)]).ok(); }
+        row
+    };
     let Some((email, next)) = row else { return Redirect::to("/signin?error=That%20link%20has%20expired%20or%20was%20already%20used.%20Ask%20for%20a%20new%20one.").into_response() };
-    db.lock().unwrap().execute("UPDATE magic SET used = 1 WHERE token_hash = ?1", params![hash(&q.token)]).ok();
     let id = upsert_user(&db, &email, "", None);
     signed_in(&db, id, &next)
 }
@@ -228,11 +260,29 @@ pub async fn google_start(Query(q): Query<Next>) -> Response {
     let Some((client_id, _)) = google() else { return Redirect::to("/signin?error=Google%20sign-in%20is%20not%20set%20up%20on%20this%20server.").into_response() };
     let state = token();
     let next = safe_next(q.next.as_deref().unwrap_or("/app"));
-    let url = reqwest::Url::parse_with_params("https://accounts.google.com/o/oauth2/v2/auth", &[
-        ("client_id", client_id.as_str()), ("redirect_uri", &format!("{}/auth/google/callback", base_url())), ("response_type", "code"),
-        ("scope", "openid email profile"), ("state", &state), ("prompt", "select_account")]).unwrap();
-    let c = format!("rot8_oauth={state}|{}; Path=/auth/google; HttpOnly; SameSite=Lax; Max-Age=600{}", urlenc(&next), if secure() { "; Secure" } else { "" });
-    ([(header::SET_COOKIE, c)], Redirect::to(url.as_str())).into_response()
+    ([(header::SET_COOKIE, oauth_cookie(&state, &next, secure()))], Redirect::to(&google_auth_url(&client_id, &base_url(), &state))).into_response()
+}
+
+/// Google's consent page for this client, returning to `base`/auth/google/callback with `state`.
+fn google_auth_url(client_id: &str, base: &str, state: &str) -> String {
+    reqwest::Url::parse_with_params("https://accounts.google.com/o/oauth2/v2/auth", &[
+        ("client_id", client_id), ("redirect_uri", &format!("{base}/auth/google/callback")), ("response_type", "code"),
+        ("scope", "openid email profile"), ("state", state), ("prompt", "select_account")]).unwrap().to_string()
+}
+
+/// The short-lived cookie that carries the OAuth state and where to go after sign-in.
+fn oauth_cookie(state: &str, next: &str, secure: bool) -> String {
+    format!("rot8_oauth={state}|{}; Path=/auth/google; HttpOnly; SameSite=Lax; Max-Age=600{}", urlenc(next), if secure { "; Secure" } else { "" })
+}
+
+/// Checks Google's return against the saved `rot8_oauth` cookie value, before anything is sent to
+/// Google: Ok((code, destination)) or the message to show.
+fn check_callback(saved: &str, state: Option<&str>, code: Option<&str>) -> Result<(String, String), &'static str> {
+    let (saved_state, next) = saved.split_once('|').unwrap_or(("", "/app"));
+    let next = safe_next(&String::from_utf8_lossy(&percent_decode(next)));
+    if saved_state.is_empty() || state != Some(saved_state) { return Err("Sign-in expired. Please try again."); }
+    let Some(code) = code else { return Err("Google did not sign you in.") };
+    Ok((code.to_string(), next))
 }
 
 #[derive(Deserialize)]
@@ -244,11 +294,10 @@ pub struct Callback {
 pub async fn google_callback(State(db): State<Db>, headers: HeaderMap, Query(q): Query<Callback>) -> Response {
     let fail = |m: &str| Redirect::to(&format!("/signin?error={}", urlenc(m))).into_response();
     let Some((client_id, secret)) = google() else { return fail("Google sign-in is not set up on this server.") };
-    let saved = cookie(&headers, "rot8_oauth").unwrap_or_default();
-    let (state, next) = saved.split_once('|').unwrap_or(("", "/app"));
-    let next = safe_next(&String::from_utf8_lossy(&percent_decode(next)));
-    if state.is_empty() || q.state.as_deref() != Some(state) { return fail("Sign-in expired. Please try again."); }
-    let Some(code) = q.code else { return fail("Google did not sign you in.") };
+    let (code, next) = match check_callback(&cookie(&headers, "rot8_oauth").unwrap_or_default(), q.state.as_deref(), q.code.as_deref()) {
+        Ok(x) => x,
+        Err(m) => return fail(m),
+    };
     let c = reqwest::Client::new();
     let form = [("code", code.as_str()), ("client_id", &client_id), ("client_secret", &secret),
         ("redirect_uri", &format!("{}/auth/google/callback", base_url())), ("grant_type", "authorization_code")]
@@ -266,13 +315,15 @@ pub async fn google_callback(State(db): State<Db>, headers: HeaderMap, Query(q):
     signed_in(&db, id, &next)
 }
 
+/// Decodes %XX escapes (exactly two hex digits); anything else, such as "%zz" or "%+1", stays as it is.
 fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16);
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 1 && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) { out.push(v); i += 3; continue; }
+        if b[i] == b'%' && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) { out.push((h * 16 + l) as u8); i += 3; continue; }
         out.push(b[i]);
         i += 1;
     }
@@ -280,6 +331,7 @@ fn percent_decode(s: &str) -> Vec<u8> {
 }
 
 pub async fn signout(State(db): State<Db>, headers: HeaderMap) -> Response {
+    if !same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
     if let Some(t) = cookie(&headers, "rot8_session") { db.lock().unwrap().execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash(&t)]).ok(); }
     ([(header::SET_COOKIE, "rot8_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string())], Redirect::to("/")).into_response()
 }
