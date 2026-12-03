@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rot8 · post-quantum readiness check by INI8 Labs</title>
+<meta name="description" content="Rot8 finds the RSA and elliptic-curve keys across your endpoints, databases, code and containers, ranks every lock, and shows how to rotate it to post-quantum. Open source, by INI8 Labs.">
+<meta name="theme-color" content="#03051a">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#03051a;--bg2:#060a26;--ink:#f3f5ff;--ink2:#c9cfe6;--mute:#8a93b4;--dim:#5f6789;--soft:#6f7aa3;
+  --line:rgba(160,175,255,.11);--line2:rgba(160,175,255,.065);
+  --blue:#5aa2ff;--blue2:#2563eb;--red:#ff5d52;--amber:#f5a524;--green:#3ddc97;--grey:#9aa3bf;
+  --f:'Geist',ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;
+  --fm:'Geist Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink2);font:400 16px/1.6 var(--f);font-variant-ligatures:no-contextual;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+img{display:block}
+code,pre,kbd{font-family:var(--fm);font-variant-ligatures:none}
+.i{width:1em;height:1em;display:inline-block;vertical-align:-.14em;flex:none}
+.wrap{max-width:1240px;margin:0 auto;padding:0 24px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+:focus-visible{outline:2px solid var(--blue);outline-offset:3px;border-radius:6px}
+
+/* nav */
+.nav{position:sticky;top:0;z-index:50;border-bottom:1px solid transparent;transition:background .3s,border-color .3s}
+.nav.scrolled{background:rgba(3,5,26,.74);-webkit-backdrop-filter:saturate(1.5) blur(16px);backdrop-filter:saturate(1.5) blur(16px);border-bottom-color:var(--line2)}
+.nav .wrap{display:flex;align-items:center;gap:40px;height:68px}
+.brand svg{display:block;height:25px;width:auto}
+.links{display:flex;gap:28px;font-size:14px;color:var(--mute)}
+.links a{transition:color .2s}.links a:hover{color:var(--ink)}
+.navr{margin-left:auto;display:flex;align-items:center;gap:8px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:38px;padding:0 15px;border-radius:10px;font:500 14px/1 var(--f);white-space:nowrap;transition:background .2s,border-color .2s,color .2s,transform .2s}
+.btn .i{width:16px;height:16px}
+.btn.ghost{color:var(--ink);border:1px solid var(--line)}.btn.ghost:hover{border-color:rgba(160,175,255,.3);background:rgba(255,255,255,.03)}
+.btn.plain{color:var(--ink2)}.btn.plain:hover{color:var(--ink)}
+.btn.light{background:#fff;color:#070b24;font-weight:600}.btn.light:hover{background:#e8ecff}
+.btn.big{height:50px;padding:0 22px;border-radius:12px;font-size:15px}
+.gh img{width:16px;height:16px;filter:brightness(0) invert(1)}
+
+/* hero */
+.hero{position:relative;margin-top:-69px;padding:136px 0 72px;overflow:hidden;isolation:isolate}
+.hero .bg{position:absolute;inset:0;z-index:-1;pointer-events:none}
+.hero .bg svg{position:absolute;inset:0;width:100%;height:100%}
+.glow{position:absolute;border-radius:50%;filter:blur(10px)}
+.glow.a{width:900px;height:900px;right:-160px;top:-120px;background:radial-gradient(closest-side,rgba(37,99,235,.30),rgba(37,99,235,.08) 55%,transparent)}
+.glow.b{width:700px;height:500px;left:-260px;top:-260px;background:radial-gradient(closest-side,rgba(90,162,255,.10),transparent)}
+.hero .grid{display:grid;grid-template-columns:minmax(0,.94fr) minmax(0,1.06fr);gap:16px;align-items:center}
+.eyebrow{display:inline-flex;align-items:center;gap:10px;height:32px;padding:0 13px 0 11px;border:1px solid var(--line);border-radius:999px;background:rgba(255,255,255,.025);font:500 13px/1 var(--f);color:var(--ink2)}
+.eyebrow .dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px rgba(61,220,151,.14)}
+.eyebrow .sep{width:1px;height:12px;background:var(--line)}
+h1{margin:26px 0 0;font:600 clamp(40px,4.9vw,64px)/1.02 var(--f);letter-spacing:-.04em;color:var(--ink)}
+h1 span,h2 span{color:var(--soft)}
+.lede{margin:24px 0 0;max-width:540px;font-size:18px;line-height:1.6;color:var(--mute)}
+.check{display:flex;gap:8px;max-width:560px;margin-top:36px;padding:6px;border:1px solid var(--line);border-radius:16px;background:rgba(10,15,45,.6);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);box-shadow:0 24px 70px -28px rgba(37,99,235,.55),inset 0 1px 0 rgba(255,255,255,.04);transition:border-color .2s}
+.check:focus-within{border-color:rgba(90,162,255,.55)}
+.check label{flex:1;display:flex;align-items:center;gap:10px;min-width:0;padding:0 8px 0 12px;color:var(--dim)}
+.check label .i{width:18px;height:18px}
+.check input{flex:1;min-width:0;height:50px;border:0;outline:0;background:transparent;color:var(--ink);font:500 17px var(--f)}
+.check input::placeholder{color:#59618a}
+.check button{display:inline-flex;align-items:center;gap:8px;height:50px;padding:0 20px;border:0;border-radius:11px;background:linear-gradient(180deg,#3d86ff,#2563eb);color:#fff;font:600 15px var(--f);cursor:pointer;white-space:nowrap;box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 10px 28px -10px rgba(37,99,235,.9);transition:filter .2s}
+.check button:hover{filter:brightness(1.08)}
+.check button .i{width:17px;height:17px}
+.assure{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:16px;font-size:13.5px;color:var(--dim)}
+.assure span{display:inline-flex;align-items:center;gap:7px}
+.assure .i{width:15px;height:15px;color:var(--green)}
+.inside{display:inline-flex;align-items:center;gap:8px;margin-top:30px;font-size:14px;color:var(--mute);transition:color .2s}
+.inside:hover{color:var(--ink)}
+.inside code{padding:3px 8px;border:1px solid var(--line);border-radius:7px;font-size:12.5px;color:var(--ink2);background:rgba(255,255,255,.025)}
+
+/* the rotation dial */
+.dial{position:relative;width:100%;aspect-ratio:640/560;margin-right:-12px}
+.dial>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.tk line{stroke:rgba(150,170,255,.16);stroke-width:1}
+.tk line.lt{stroke:rgba(150,170,255,.34)}
+.tk{transform-origin:320px 280px;animation:spin 160s linear infinite}
+.orbit{fill:none;stroke:rgba(150,170,255,.10);stroke-width:1;stroke-dasharray:2 7}
+.disc{fill:rgba(4,7,30,.72);stroke:rgba(150,170,255,.08)}
+.comet{fill:none;stroke:#d8e9ff;stroke-width:15;stroke-linecap:round;stroke-dasharray:7 120;animation:comet 3.6s cubic-bezier(.45,.05,.4,1) infinite;filter:url(#blur)}
+.beam{stroke:url(#beam);stroke-width:2}
+.pulse{fill:none;stroke:var(--green);stroke-width:2;opacity:0;transform-box:fill-box;transform-origin:center}
+.pulse.go{animation:pulse 1.1s ease-out}
+.chips{position:absolute;inset:0;pointer-events:none}
+.chip{position:absolute;left:0;top:0;display:flex;align-items:center;gap:7px;height:30px;padding:0 11px 0 9px;border:1px solid rgba(255,93,82,.38);border-radius:9px;background:rgba(34,10,26,.78);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);color:#ffd8d4;font:500 12.5px/1 var(--fm);white-space:nowrap;box-shadow:0 10px 26px -12px rgba(0,0,0,.9);will-change:transform,opacity;transition:background .35s,border-color .35s,color .35s}
+.chip .tag{padding-right:8px;border-right:1px solid rgba(255,255,255,.12);font:600 9.5px/1 var(--f);letter-spacing:.09em;color:rgba(255,255,255,.42)}
+.chip .i{width:13px;height:13px;color:var(--red)}
+.chip.pq{border-color:rgba(61,220,151,.5);background:rgba(6,36,30,.8);color:#d2fbe8}
+.chip.pq .i{color:var(--green)}
+.chip .lk,.chip .ok{display:inline-flex}
+.chip.pq .lk{display:none}.chip:not(.pq) .ok{display:none}
+.chip.flash{animation:flash 1s ease-out}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes comet{from{stroke-dashoffset:8}to{stroke-dashoffset:-104}}
+@keyframes pulse{0%{opacity:.9;transform:scale(.4)}100%{opacity:0;transform:scale(2.6)}}
+@keyframes flash{0%{box-shadow:0 0 0 0 rgba(61,220,151,.75),0 0 34px rgba(61,220,151,.55)}100%{box-shadow:0 0 0 16px rgba(61,220,151,0),0 10px 26px -12px rgba(0,0,0,.9)}}
+
+/* sections */
+section{position:relative;padding:128px 0}
+.kicker{display:inline-flex;align-items:center;gap:8px;font:500 12px/1 var(--fm);letter-spacing:.14em;text-transform:uppercase;color:var(--blue)}
+h2{margin:16px 0 0;font:600 clamp(34px,4.2vw,52px)/1.04 var(--f);letter-spacing:-.035em;color:var(--ink)}
+.sub{margin:20px 0 0;max-width:600px;font-size:17.5px;line-height:1.65;color:var(--mute)}
+.center{text-align:center}.center .sub{margin-left:auto;margin-right:auto}
+.hair{height:1px;background:linear-gradient(90deg,transparent,var(--line),transparent)}
+.more{display:inline-flex;align-items:center;gap:7px;margin-top:26px;font-size:15px;font-weight:500;color:var(--blue)}
+.more .i{width:16px;height:16px;transition:transform .2s}.more:hover .i{transform:translateX(3px)}
+
+/* clock */
+.clock .grid{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:64px;align-items:center}
+.panel{border:1px solid var(--line);border-radius:22px;background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.012));box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 40px 90px -50px rgba(0,0,0,.9)}
+.chart{padding:26px 26px 18px}
+.chart svg{display:block;width:100%;height:auto}
+.chart .narrow{display:none}
+.chart text{font-family:var(--f)}
+.chart .yr{font:400 12px var(--fm);fill:var(--dim)}
+.chart .lb{font-size:13.5px;font-weight:500;fill:var(--ink)}
+.chart .lb tspan{fill:var(--mute);font-weight:400}
+.chart .ex{font-size:12.5px;font-weight:500}
+.chart .mk{font:500 11.5px var(--fm)}
+.note{margin:6px 0 0;padding:14px 4px 0;border-top:1px solid var(--line2);font-size:12.5px;color:var(--dim)}
+.mosca{margin-top:34px;padding:22px 22px 20px;border:1px solid var(--line);border-radius:18px;background:linear-gradient(180deg,rgba(90,162,255,.05),rgba(255,255,255,.012))}
+.mosca .eq{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto minmax(0,1fr);gap:12px;align-items:start}
+.mosca .t{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+.mosca .t b{font:500 34px/1 var(--fm);color:var(--ink)}
+.mosca .t small{font-size:13px;line-height:1.4;color:var(--mute)}
+.mosca .op{font:400 30px/1 var(--fm);color:var(--dim);padding-top:2px}
+.mosca .then{display:flex;align-items:baseline;gap:12px;margin-top:18px;padding-top:16px;border-top:1px solid var(--line2);font-size:13.5px;line-height:1.55;color:var(--dim)}
+.mosca .v{flex:none;padding:5px 10px;border-radius:8px;background:rgba(255,93,82,.12);border:1px solid rgba(255,93,82,.32);color:#ffb0a8;font:600 13px/1 var(--f)}
+
+/* where locks hide */
+.rows{margin-top:56px;border-top:1px solid var(--line2)}
+.row{display:grid;grid-template-columns:52px minmax(0,1.25fr) minmax(0,1fr) 220px;gap:28px;align-items:center;padding:30px 0;border-bottom:1px solid var(--line2)}
+.ri{display:flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:12px;background:linear-gradient(180deg,rgba(90,162,255,.16),rgba(37,99,235,.06));border:1px solid rgba(90,162,255,.22);color:#9cc4ff}
+.ri .i{width:21px;height:21px}
+.row h3{margin:0;font:600 19px/1.3 var(--f);letter-spacing:-.01em;color:var(--ink)}
+.row p{margin:6px 0 0;font-size:15px;line-height:1.55;color:var(--mute)}
+.find{display:flex;flex-direction:column;gap:9px;font:400 13px/1.4 var(--fm);color:var(--ink2)}
+.find>div{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.find code{color:var(--ink)}
+.find .d{color:var(--dim)}
+.p{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:6px;font:600 11.5px/1 var(--f);letter-spacing:.01em}
+.p.now{background:rgba(255,93,82,.13);color:#ff9d94;border:1px solid rgba(255,93,82,.28)}
+.p.next{background:rgba(245,165,36,.12);color:#ffc970;border:1px solid rgba(245,165,36,.28)}
+.p.win{background:rgba(90,162,255,.12);color:#9cc4ff;border:1px solid rgba(90,162,255,.3)}
+.p.safe{background:rgba(61,220,151,.12);color:#86ecbf;border:1px solid rgba(61,220,151,.3)}
+.logos{display:flex;align-items:center;justify-content:flex-end;gap:20px}
+.logos img{height:26px;width:auto}
+.logos img.sq{height:28px}
+.logos img.big{height:40px;margin:-6px 0}
+.logos img.mono{filter:brightness(0) invert(1);opacity:.88}
+
+/* ranked */
+.ranked .grid{display:grid;grid-template-columns:minmax(0,.72fr) minmax(0,1.28fr);gap:64px;align-items:center}
+.verdicts{margin-top:34px;display:flex;flex-direction:column}
+.vd{display:grid;grid-template-columns:12px 108px minmax(0,1fr);gap:12px;align-items:baseline;padding:13px 0;border-top:1px solid var(--line2);font-size:14.5px}
+.vd:last-child{border-bottom:1px solid var(--line2)}
+.vd i{width:10px;height:10px;border-radius:3px;transform:translateY(1px)}
+.vd b{font-weight:600;color:var(--ink)}
+.vd span{color:var(--mute)}
+.c-now{background:var(--red)}.c-next{background:var(--amber)}.c-later{background:#a3abc2}.c-vendor{background:#d3d8e6}.c-safe{background:#32a071}
+.stage2{position:relative}
+.win{position:relative;border-radius:16px;overflow:hidden;background:#f6f7fb;color:#3b4462;box-shadow:0 0 0 1px rgba(255,255,255,.1),0 50px 120px -40px rgba(0,0,0,.95),0 0 120px -30px rgba(37,99,235,.35)}
+.wbar{display:flex;align-items:center;gap:14px;height:44px;padding:0 16px;background:#fff;border-bottom:1px solid #e6e9f2}
+.dots{display:flex;gap:7px}.dots i{width:11px;height:11px;border-radius:50%;background:#e2e5ee}
+.wt{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:#0a1033}
+.wt .i{width:15px;height:15px;color:#2563eb}
+.sample{margin-left:auto;padding:3px 8px;border-radius:6px;background:#eef1f8;font-size:11.5px;font-weight:600;color:#5b6483}
+.wbody{display:grid;grid-template-columns:240px minmax(0,1fr)}
+.side{padding:22px 20px;border-right:1px solid #e6e9f2;background:#fff}
+.score{position:relative;width:92px;height:92px}
+.score svg{width:100%;height:100%;transform:rotate(-90deg)}
+.score .trk{fill:none;stroke:#edf0f6;stroke-width:8}
+.score .val{fill:none;stroke:#f79009;stroke-width:8;stroke-linecap:round}
+.score b{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;font:600 28px/1 var(--f);letter-spacing:-.03em;color:#0a1033}
+.score b small{margin-top:4px;font:500 11px var(--f);color:#8a92ad;letter-spacing:0}
+.side .st{margin-top:16px;font:600 17px/1.25 var(--f);color:#0a1033}
+.side p{margin:6px 0 0;font-size:12.5px;line-height:1.5;color:#68718f}
+.sbar{display:flex;gap:2px;height:8px;margin-top:18px;border-radius:4px;overflow:hidden}
+.sbar i{display:block}
+.sleg{display:grid;grid-template-columns:1fr auto;gap:7px 10px;margin-top:14px;font-size:12px;color:#5b6483}
+.sleg span{display:inline-flex;align-items:center;gap:7px}
+.sleg span i{width:8px;height:8px;border-radius:2px}
+.sleg b{font-weight:600;color:#0a1033;text-align:right;font-variant-numeric:tabular-nums}
+.main{padding:8px 0 44px;background:#fff}
+.mh{display:flex;align-items:center;justify-content:space-between;padding:12px 22px 10px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:#8a92ad}
+.lrow{display:grid;grid-template-columns:22px minmax(0,1fr) 40px 92px;gap:12px;align-items:center;padding:12px 22px;border-top:1px solid #eef0f6}
+.lrow .n{font:500 12px var(--fm);color:#a0a7bf}
+.lrow .nm{min-width:0;font-size:14px;font-weight:600;color:#0a1033;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lrow .nm small{display:block;margin-top:2px;font-size:12px;font-weight:400;color:#7b84a3;overflow:hidden;text-overflow:ellipsis}
+.lrow .rule{font:500 11.5px var(--fm);color:#5b6483;text-align:center;padding:3px 0;border-radius:5px;background:#f1f3f8}
+.pl{display:inline-flex;align-items:center;justify-content:center;height:22px;border-radius:999px;font-size:11.5px;font-weight:600}
+.pl.now{background:#fef3f2;color:#d92d20}.pl.next{background:#fffaeb;color:#b54708}.pl.vendor{background:#f2f4f7;color:#475467}.pl.safe{background:#ecfdf3;color:#067647}
+.fix{position:relative;margin:-36px 0 0 -36px;width:min(460px,88%);padding:16px 18px;border:1px solid rgba(160,175,255,.18);border-radius:14px;background:rgba(8,12,40,.86);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);box-shadow:0 30px 70px -30px rgba(0,0,0,.95),inset 0 1px 0 rgba(255,255,255,.06)}
+.fix .fh{display:flex;align-items:center;gap:10px;font-size:13.5px;font-weight:600;color:var(--ink)}
+.fix .fh .p{margin-left:auto}
+.fix .fp{margin-top:3px;font:400 12px var(--fm);color:var(--dim)}
+.fix pre{margin:12px 0 0;padding:12px 14px;border-radius:10px;background:rgba(0,0,0,.35);font-size:12.5px;line-height:1.7;overflow-x:auto;white-space:pre}
+.fix .del{color:#ff9d94}.fix .add{color:#86ecbf}
+.fix .ok{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;color:#86ecbf}
+.fix .ok .i{width:16px;height:16px}
+
+/* run it */
+.run .grid{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:64px;align-items:center}
+.tabs{display:flex;flex-direction:column;gap:6px;margin-top:34px}
+.tab{display:grid;grid-template-columns:40px minmax(0,1fr);gap:14px;align-items:center;width:100%;padding:12px 14px;border:1px solid transparent;border-radius:14px;background:none;color:var(--mute);font:inherit;text-align:left;cursor:pointer;transition:background .2s,border-color .2s,color .2s}
+.tab:hover{background:rgba(255,255,255,.02)}
+.tab[aria-selected=true]{border-color:var(--line);background:rgba(255,255,255,.035);color:var(--ink2)}
+.tab .ti{display:flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:10px;border:1px solid var(--line);background:rgba(255,255,255,.02)}
+.tab .ti .i{width:19px;height:19px;color:#9cc4ff}
+.tab .ti img{width:20px;height:20px}
+.tab b{display:block;font-size:15px;font-weight:600;color:var(--ink)}
+.tab small{display:block;margin-top:1px;font-size:13.5px}
+.term{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#050824;box-shadow:0 40px 100px -40px rgba(0,0,0,.95),0 0 90px -40px rgba(37,99,235,.4)}
+.tbar{display:flex;align-items:center;gap:12px;height:42px;padding:0 14px;border-bottom:1px solid var(--line2);background:rgba(255,255,255,.02)}
+.tbar .dots i{background:rgba(255,255,255,.12)}
+.tbar span{font:400 12.5px var(--fm);color:var(--dim)}
+.copy{margin-left:auto;display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:none;color:var(--mute);font:500 12px var(--f);cursor:pointer}
+.copy:hover{color:var(--ink)}
+.copy .i{width:14px;height:14px}
+.copy.done{color:var(--green);border-color:rgba(61,220,151,.4)}
+.term pre{margin:0;padding:22px 22px 24px;min-height:268px;font-size:13.5px;line-height:1.75;color:var(--ink2);overflow-x:auto;white-space:pre}
+.term .pr{color:var(--blue)}.term .cm{color:var(--dim)}.term .r{color:#ff8a80}.term .a{color:#ffc35c}.term .g{color:#6ee7b0}.term .w{color:var(--ink)}
+.outs{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px;font-size:13.5px;color:var(--dim)}
+.outs code{padding:3px 8px;border:1px solid var(--line2);border-radius:7px;font-size:12.5px;color:var(--ink2)}
+
+/* principles */
+.princ{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin-top:60px;border-top:1px solid var(--line2);border-bottom:1px solid var(--line2)}
+.pr4{padding:30px 28px 32px 0}
+.pr4+.pr4{padding-left:28px;border-left:1px solid var(--line2)}
+.pr4 .i,.pr4 img{display:block;width:22px;height:22px;color:#9cc4ff}
+.pr4 img{filter:brightness(0) invert(1);opacity:.9}
+.pr4 h3{margin:18px 0 0;font:600 17px/1.3 var(--f);color:var(--ink)}
+.pr4 p{margin:8px 0 0;font-size:14.5px;line-height:1.55;color:var(--mute)}
+
+/* closing */
+.close{padding:150px 0 140px;overflow:hidden;isolation:isolate}
+.close .ring{position:absolute;left:50%;top:50%;width:640px;height:640px;transform:translate(-50%,-50%);z-index:-1;opacity:.5;pointer-events:none}
+.close .ring svg{width:100%;height:100%;animation:spin 90s linear infinite}
+.close .halo{position:absolute;left:50%;top:50%;width:1000px;height:640px;transform:translate(-50%,-50%);z-index:-1;background:radial-gradient(closest-side,rgba(37,99,235,.22),transparent);pointer-events:none}
+.close h2{font-size:clamp(38px,5vw,64px)}
+.ctas{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin-top:40px}
+.by{display:flex;align-items:center;justify-content:center;gap:16px;margin-top:64px;font-size:14px;color:var(--dim)}
+.by svg{height:52px;width:auto;display:block}
+footer{border-top:1px solid var(--line2)}
+footer .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:16px 28px;padding-top:28px;padding-bottom:28px;font-size:13.5px;color:var(--dim)}
+footer .brand svg{height:19px}
+footer nav{margin-left:auto;display:flex;flex-wrap:wrap;gap:22px}
+footer nav a:hover{color:var(--ink)}
+
+/* responsive */
+@media (max-width:1080px){
+  .hero .grid,.clock .grid,.ranked .grid,.run .grid{grid-template-columns:minmax(0,1fr);gap:48px}
+  .dial{max-width:640px;margin:8px auto 0}
+  .row{grid-template-columns:52px minmax(0,1fr) minmax(0,1fr)}
+  .row .logos{grid-column:2/-1;justify-content:flex-start}
+  .princ{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .pr4:nth-child(3){padding-left:0;border-left:0}
+  .pr4:nth-child(n+3){border-top:1px solid var(--line2)}
+  .fix{margin-left:16px}
+}
+@media (max-width:900px){.links{display:none}.nav .wrap{gap:16px}}
+@media (max-width:720px){
+  section{padding:88px 0}
+  .hero{padding:118px 0 64px}
+  .wrap{padding:0 16px}
+  .lede{font-size:16.5px}
+  .check{flex-direction:column;padding:6px}
+  .check label{height:50px}
+  .check button{justify-content:center}
+  .row{grid-template-columns:44px minmax(0,1fr);gap:14px 16px;padding:24px 0}
+  .row .find,.row .logos{grid-column:2/-1}
+  .ri{width:40px;height:40px}
+  .wbody{grid-template-columns:minmax(0,1fr)}
+  .side{border-right:0;border-bottom:1px solid #e6e9f2;display:grid;grid-template-columns:92px minmax(0,1fr);gap:4px 18px;align-items:center}
+  .side .sbar,.side .sleg{grid-column:1/-1}
+  .side .st{margin-top:0}
+  .lrow{grid-template-columns:minmax(0,1fr) 84px;padding:11px 16px}
+  .lrow .n,.lrow .rule{display:none}
+  .main{padding-bottom:28px}
+  .fix{width:auto;margin:-20px 12px 0}
+  .princ{grid-template-columns:minmax(0,1fr)}
+  .pr4,.pr4+.pr4{padding:24px 0;border-left:0}
+  .pr4+.pr4{border-top:1px solid var(--line2)}
+  .term pre{font-size:12px;padding:18px 16px;min-height:0}
+  .chart{padding:18px 14px 12px}
+  .chart .wide{display:none}.chart .narrow{display:block}
+  .mosca{padding:18px 16px}
+  .mosca .t b{font-size:26px}
+  .mosca .op{font-size:22px}
+  .mosca .t small{font-size:12px}
+  .mosca .then{flex-direction:column;gap:10px}
+  .chip{height:25px;padding:0 8px 0 7px;font-size:10.5px;gap:5px}
+  .chip .tag{display:none}
+  .chip .i{width:11px;height:11px}
+  .navr .plain{display:none}
+  .by{flex-direction:column;gap:10px}
+  footer nav{margin-left:0}
+}
+@media (max-width:420px){.nav .gh{display:none}}
+@media (prefers-reduced-motion:reduce){.tk,.comet,.close .ring svg{animation:none}.comet{display:none}html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+
+<header class="nav" id="nav">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Rot8 home">{{svg:assets/logo/rot8-wordmark-white.svg:nv}}</a>
+    <nav class="links" aria-label="Sections">
+      <a href="#clock">Why now</a>
+      <a href="#where">What it finds</a>
+      <a href="#ranked">Decision model</a>
+      <a href="#run">Run it</a>
+      <a href="https://github.com/ini8labs/rot8#readme">Docs</a>
+    </nav>
+    <div class="navr">
+      <a class="btn ghost gh" href="https://github.com/ini8labs/rot8"><img src="/assets/brands/github.svg" alt="">Open source</a>
+      <a class="btn plain" href="/signin">Sign in</a>
+      <a class="btn light" href="/signin">Get started free</a>
+    </div>
+  </div>
+</header>
+
+<main>
+<section class="hero" id="top">
+  <div class="bg" aria-hidden="true">
+    <div class="glow a"></div><div class="glow b"></div>
+    <svg>
+      <defs>
+        <pattern id="lat" width="38" height="33" patternUnits="userSpaceOnUse" patternTransform="skewX(-26)"><circle cx="2" cy="2" r="1.15" fill="#90a8ff"/></pattern>
+        <radialGradient id="latf" cx="70%" cy="45%" r="62%"><stop offset="0" stop-color="#fff" stop-opacity=".55"/><stop offset=".6" stop-color="#fff" stop-opacity=".16"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+        <mask id="latm"><rect width="100%" height="100%" fill="url(#latf)"/></mask>
+      </defs>
+      <rect width="100%" height="100%" fill="url(#lat)" mask="url(#latm)" opacity=".8"/>
+    </svg>
+  </div>
+  <div class="wrap grid">
+    <div>
+      <span class="eyebrow"><span class="dot"></span>Post-quantum readiness<span class="sep"></span>Open source · Rust</span>
+      <h1>Every lock a quantum computer will break. <span>Found, ranked, rotated.</span></h1>
+      <p class="lede">Rot8 finds the RSA and elliptic-curve keys across your endpoints, databases, code and containers, ranks each one by how long its data must stay secret, and gives you the change that rotates it to post-quantum.</p>
+      <form class="check" action="/check" method="get" id="check">
+        <label>{{icon:globe}}<span class="sr">Your domain</span><input type="text" name="domain" placeholder="yourcompany.com" required autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></label>
+        <button type="submit">Check readiness {{icon:arrow-right}}</button>
+      </form>
+      <div class="assure"><span>{{icon:circle-check}}Public endpoints only</span><span>{{icon:circle-check}}No sign-up</span><span>{{icon:circle-check}}About a minute</span></div>
+      <a class="inside" href="#run">Or scan the inside: <code>rot8 scan --repos .</code>{{icon:arrow-right}}</a>
+    </div>
+
+    <div class="dial" id="dial" role="img" aria-label="The Rot8 mark as a dial: classical locks such as RSA-2048 and X25519 travel around the ring and come out as post-quantum ones such as ML-KEM-768 and X25519MLKEM768.">
+      <svg viewBox="0 0 640 560" aria-hidden="true">
+        <defs>
+          <radialGradient id="core" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#2563eb" stop-opacity=".55"/><stop offset=".55" stop-color="#2563eb" stop-opacity=".12"/><stop offset="1" stop-color="#2563eb" stop-opacity="0"/></radialGradient>
+          <linearGradient id="beam" gradientUnits="userSpaceOnUse" x1="422" y1="162" x2="492" y2="82"><stop offset="0" stop-color="#5aa2ff" stop-opacity=".9"/><stop offset="1" stop-color="#3ddc97" stop-opacity="0"/></linearGradient>
+          <filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.2"/></filter>
+        </defs>
+        <g class="tk">{{ticks}}</g>
+        <circle class="orbit" cx="320" cy="280" r="240"/>
+        <circle cx="320" cy="280" r="215" fill="url(#core)"/>
+        <circle class="disc" cx="320" cy="280" r="172"/>
+        <line class="beam" x1="422" y1="162" x2="492" y2="82"/>
+        <circle class="pulse" id="pulse" cx="477" cy="99" r="10"/>
+        <g transform="translate(320 280) scale(1.5) translate(-128 -128)">
+          {{inner:assets/logo/rot8-mark-plain.svg:dm}}
+          <path class="comet" d="{{arc}}" pathLength="100"/>
+        </g>
+      </svg>
+      <div class="chips" id="chips"></div>
+    </div>
+  </div>
+</section>
+
+<div class="hair"></div>
+
+<section class="clock" id="clock">
+  <div class="wrap grid">
+    <div>
+      <span class="kicker">Why now</span>
+      <h2>Recorded today. <span>Readable later.</span></h2>
+      <p class="sub">Encrypted traffic can be captured now and decrypted once a large quantum computer exists. So the deadline is not the day that machine arrives. It is the day your data stops needing to be secret.</p>
+      <div class="mosca">
+        <div class="eq">
+          <div class="t"><b>x</b><small>years the data must stay secret</small></div><span class="op">+</span>
+          <div class="t"><b>y</b><small>years to rotate the lock</small></div><span class="op">&gt;</span>
+          <div class="t"><b>z</b><small>years left until 2030</small></div>
+        </div>
+        <div class="then"><span class="v">Rotate now</span><span>when it holds. Mosca's inequality, the core rule of Rot8's decision model. Not sure how long your data lives? Rot8 assumes 10 years and says so.</span></div>
+      </div>
+      <a class="more" href="https://github.com/ini8labs/rot8/blob/main/docs/decision-model.md">Read the decision model {{icon:arrow-right}}</a>
+    </div>
+    <div class="panel chart">
+      <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+        <defs>
+          <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="#ff5d52" fill-opacity=".22"/><rect width="3" height="7" fill="#ff5d52" fill-opacity=".75"/></pattern>
+          <linearGradient id="fadeR" x1="0" x2="1"><stop offset=".7" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+          <mask id="fadeM"><rect x="0" y="0" width="640" height="330" fill="url(#fadeR)"/></mask>
+          <mask id="fadeN"><rect x="0" y="0" width="340" height="360" fill="url(#fadeR)"/></mask>
+        </defs>
+      </svg>
+      <svg class="wide" viewBox="0 0 640 330" role="img" aria-label="Timeline from 2026 to 2042. RSA and elliptic curves are deprecated after 2030 and disallowed after 2035. Session tokens expire long before 2030. Customer records kept 7 years are exposed from 2030 to 2033. Health records kept 25 years are exposed from 2030 to 2051.">
+
+        <!-- x(year) = 24 + (year - 2026) * 37 -->
+        <line x1="172" y1="40" x2="172" y2="276" stroke="#ff5d52" stroke-opacity=".75" stroke-dasharray="4 4"/>
+        <line x1="357" y1="40" x2="357" y2="276" stroke="#8a93b4" stroke-opacity=".55" stroke-dasharray="4 4"/>
+        <text class="mk" x="178" y="30" fill="#ff9d94">2030 · deprecated</text>
+        <text class="mk" x="363" y="30" fill="#8a93b4">2035 · disallowed</text>
+
+        <text class="lb" x="24" y="76">Session tokens <tspan>· hours</tspan></text>
+        <rect x="24" y="88" width="6" height="18" rx="3" fill="#3ddc97"/>
+        <text class="ex" x="40" y="102" fill="#86ecbf">Gone long before 2030 · safe to wait</text>
+
+        <text class="lb" x="24" y="148">Customer records <tspan>· 7 years</tspan></text>
+        <rect x="24" y="160" width="148" height="18" rx="4" fill="#2563eb"/>
+        <rect x="172" y="160" width="111" height="18" fill="url(#hatch)"/>
+        <rect x="24" y="160" width="259" height="18" rx="4" fill="none" stroke="#fff" stroke-opacity=".06"/>
+        <text class="ex" x="293" y="174" fill="#ff9d94">Exposed 2030 → 2033</text>
+
+        <text class="lb" x="24" y="220">Health records <tspan>· 25 years</tspan></text>
+        <g mask="url(#fadeM)">
+          <rect x="24" y="232" width="148" height="18" rx="4" fill="#2563eb"/>
+          <rect x="172" y="232" width="468" height="18" fill="url(#hatch)"/>
+        </g>
+        <text class="ex" x="616" y="220" text-anchor="end" fill="#ff9d94">Exposed 2030 → 2051</text>
+
+        <line x1="24" y1="286" x2="616" y2="286" stroke="#8a93b4" stroke-opacity=".25"/>
+        <text class="yr" x="24" y="308">2026</text>
+        <text class="yr" x="172" y="308" text-anchor="middle">2030</text>
+        <text class="yr" x="357" y="308" text-anchor="middle">2035</text>
+        <text class="yr" x="542" y="308" text-anchor="middle">2040</text>
+      </svg>
+      <svg class="narrow" viewBox="0 0 340 360" role="img" aria-label="Timeline from 2026 to 2042. RSA and elliptic curves are deprecated after 2030 and disallowed after 2035. Session tokens expire long before 2030. Customer records kept 7 years are exposed from 2030 to 2033. Health records kept 25 years are exposed from 2030 to 2051.">
+        <!-- x(year) = 8 + (year - 2026) * 20.5 -->
+        <line x1="90" y1="40" x2="90" y2="300" stroke="#ff5d52" stroke-opacity=".75" stroke-dasharray="4 4"/>
+        <line x1="192.5" y1="40" x2="192.5" y2="300" stroke="#8a93b4" stroke-opacity=".55" stroke-dasharray="4 4"/>
+        <text class="mk" x="94" y="22" fill="#ff9d94">2030</text><text class="mk" x="94" y="35" fill="#ff9d94">deprecated</text>
+        <text class="mk" x="196.5" y="22" fill="#8a93b4">2035</text><text class="mk" x="196.5" y="35" fill="#8a93b4">disallowed</text>
+        <text class="lb" x="8" y="78">Session tokens <tspan>· hours</tspan></text>
+        <rect x="8" y="88" width="6" height="16" rx="3" fill="#3ddc97"/>
+        <text class="ex" x="22" y="101" fill="#86ecbf">Gone before 2030</text>
+        <text class="lb" x="8" y="152">Customer records <tspan>· 7 years</tspan></text>
+        <rect x="8" y="162" width="82" height="16" rx="4" fill="#2563eb"/>
+        <rect x="90" y="162" width="61.5" height="16" fill="url(#hatch)"/>
+        <text class="ex" x="160" y="175" fill="#ff9d94">Exposed → 2033</text>
+        <text class="lb" x="8" y="226">Health records <tspan>· 25 years</tspan></text>
+        <g mask="url(#fadeN)">
+          <rect x="8" y="236" width="82" height="16" rx="4" fill="#2563eb"/>
+          <rect x="90" y="236" width="250" height="16" fill="url(#hatch)"/>
+        </g>
+        <text class="ex" x="8" y="274" fill="#ff9d94">Exposed 2030 → 2051</text>
+        <line x1="8" y1="306" x2="332" y2="306" stroke="#8a93b4" stroke-opacity=".25"/>
+        <text class="yr" x="8" y="326">2026</text>
+        <text class="yr" x="90" y="326" text-anchor="middle">2030</text>
+        <text class="yr" x="192.5" y="326" text-anchor="middle">2035</text>
+        <text class="yr" x="295" y="326" text-anchor="middle">2040</text>
+      </svg>
+      <p class="note">Dates from NIST IR 8547 (initial public draft). Data lifetimes are examples; Rot8 asks for yours.</p>
+    </div>
+  </div>
+</section>
+
+<div class="hair"></div>
+
+<section id="where">
+  <div class="wrap">
+    <span class="kicker">What it finds</span>
+    <h2>Locks hide in five places. <span>Rot8 looks in all of them.</span></h2>
+    <div class="rows">
+      <div class="row">
+        <span class="ri">{{icon:globe}}</span>
+        <div><h3>Public endpoints</h3><p>Every public host of your domain, from certificate logs, passive DNS, DNS and your own pages. Each is offered hybrid post-quantum key exchange, the way a current browser connects.</p></div>
+        <div class="find"><code>shop.example.com</code><div><span class="d">TLS 1.3 · X25519 only</span><span class="p now">Rotate now</span></div></div>
+        <div class="logos"><img src="/assets/brands/cloudflare.svg" alt="Cloudflare"><img src="/assets/brands/akamai.svg" alt="Akamai"><img class="sq" src="/assets/brands/fastly.svg" alt="Fastly"><img class="mono" src="/assets/brands/vercel.svg" alt="Vercel"></div>
+      </div>
+      <div class="row">
+        <span class="ri">{{icon:database}}</span>
+        <div><h3>Databases</h3><p>Speaks the PostgreSQL and MySQL handshakes to see whether TLS is on, and flags connection strings that do not require it.</p></div>
+        <div class="find"><code>orders-db:5432</code><div><span class="d">accepts plain connections</span><span class="p now">Rotate now</span></div></div>
+        <div class="logos"><img class="sq" src="/assets/brands/postgresql.svg" alt="PostgreSQL"><img class="sq big" src="/assets/brands/mysql.svg" alt="MySQL"><img class="sq" src="/assets/brands/redis.svg" alt="Redis"><img class="sq" src="/assets/brands/mongodb.svg" alt="MongoDB"></div>
+      </div>
+      <div class="row">
+        <span class="ri">{{icon:folder-git-2}}</span>
+        <div><h3>Code and config</h3><p>Certificates, private keys, nginx and sshd settings, and RSA or elliptic-curve calls in eight languages, each with its file and line.</p></div>
+        <div class="find"><code>edge/nginx.conf:14</code><div><span class="d">ssl_ecdh_curve X25519</span><span class="p win">One-line fix</span></div></div>
+        <div class="logos"><img class="sq mono" src="/assets/brands/github.svg" alt="GitHub"><img class="sq" src="/assets/brands/nginx.svg" alt="nginx"><img class="sq" src="/assets/brands/python.svg" alt="Python"><img class="sq" src="/assets/brands/nodedotjs.svg" alt="Node.js"></div>
+      </div>
+      <div class="row">
+        <span class="ri">{{icon:container}}</span>
+        <div><h3>Container images</h3><p>Read straight from the registry: the OS packages, the OpenSSL version, and keys or certificates baked into layers.</p></div>
+        <div class="find"><code>node:18-alpine</code><div><span class="d">OpenSSL 3.0, no ML-KEM</span><span class="p next">Next</span></div></div>
+        <div class="logos"><img class="sq" src="/assets/brands/docker.svg" alt="Docker"><img class="sq mono" src="/assets/brands/alpinelinux.svg" alt="Alpine Linux"><img class="sq" src="/assets/brands/debian.svg" alt="Debian"><img class="sq" src="/assets/brands/ubuntu.svg" alt="Ubuntu"></div>
+      </div>
+      <div class="row">
+        <span class="ri">{{icon:server}}</span>
+        <div><h3>Kubernetes</h3><p>A read-only daily job inside the cluster finds the running images, TLS services and databases on its own. It never reads secrets.</p></div>
+        <div class="find"><code>payments.prod.svc:8443</code><div><span class="d">ECDHE P-256</span><span class="p next">Next</span></div></div>
+        <div class="logos"><img class="sq" src="/assets/brands/kubernetes.svg" alt="Kubernetes"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="hair"></div>
+
+<section class="ranked" id="ranked">
+  <div class="wrap grid">
+    <div>
+      <span class="kicker">Decision model</span>
+      <h2>Ranked, not just listed. <span>Then rotated.</span></h2>
+      <p class="sub">Fixed rules rank every lock, and each lock shows the rules that fired and the exact change. Re-scan, and Rot8 proves it rotated.</p>
+      <div class="verdicts">
+        <div class="vd"><i class="c-now"></i><b>Rotate now</b><span>The data outlives 2030 and the lock is exposed today.</span></div>
+        <div class="vd"><i class="c-next"></i><b>Next</b><span>Exposed, but the data expires sooner or the fix is an upgrade.</span></div>
+        <div class="vd"><i class="c-later"></i><b>Later</b><span>Signatures and short-lived tokens: nothing to harvest.</span></div>
+        <div class="vd"><i class="c-vendor"></i><b>Vendor</b><span>Run by a platform. Rot8 tells you what to ask them.</span></div>
+        <div class="vd"><i class="c-safe"></i><b>Safe</b><span>Hybrid post-quantum key exchange is already on.</span></div>
+      </div>
+    </div>
+    <div class="stage2">
+      <div class="win" aria-label="Sample dashboard for an example company">
+        <div class="wbar"><span class="dots"><i></i><i></i><i></i></span><span class="wt">{{icon:layout-dashboard}}Northwind · Overview</span><span class="sample">Sample data</span></div>
+        <div class="wbody">
+          <div class="side">
+            <div class="score"><svg viewBox="0 0 92 92"><circle class="trk" cx="46" cy="46" r="38"/><circle class="val" cx="46" cy="46" r="38" pathLength="100" stroke-dasharray="41 100"/></svg><b>41<small>/ 100</small></b></div>
+            <div><div class="st">Not ready yet</div><p>186 locks from 412 findings across 23 endpoints, 6 repositories and 14 images.</p></div>
+            <div class="sbar"><i class="c-now" style="flex:9"></i><i class="c-next" style="flex:31"></i><i class="c-later" style="flex:118"></i><i class="c-vendor" style="flex:14"></i><i class="c-safe" style="flex:14"></i></div>
+            <div class="sleg"><span><i class="c-now"></i>Rotate now</span><b>9</b><span><i class="c-next"></i>Next</span><b>31</b><span><i class="c-later"></i>Later</span><b>118</b><span><i class="c-vendor"></i>Vendor</span><b>14</b><span><i class="c-safe"></i>Safe</span><b>14</b></div>
+          </div>
+          <div class="main">
+            <div class="mh"><span>Top locks</span><span>Rule</span></div>
+            <div class="lrow"><span class="n">1</span><span class="nm">api.northwind.example<small>TLS 1.3 · X25519 only · data secret to 2036</small></span><span class="rule">R1</span><span class="pl now">Rotate now</span></div>
+            <div class="lrow"><span class="n">2</span><span class="nm">orders-db.internal:5432<small>PostgreSQL accepts plain connections</small></span><span class="rule">D1</span><span class="pl now">Rotate now</span></div>
+            <div class="lrow"><span class="n">3</span><span class="nm">Northwind internal root CA<small>RSA-2048 · valid to 2036 · in 2 repositories</small></span><span class="rule">R4</span><span class="pl now">Rotate now</span></div>
+            <div class="lrow"><span class="n">4</span><span class="nm">node:18-alpine<small>Bundled OpenSSL 3.0 · cannot offer ML-KEM</small></span><span class="rule">R11</span><span class="pl next">Next</span></div>
+            <div class="lrow"><span class="n">5</span><span class="nm">Mail for northwind.example<small>Hosted email provider</small></span><span class="rule">R8</span><span class="pl vendor">Vendor</span></div>
+            <div class="lrow"><span class="n">6</span><span class="nm">www.northwind.example<small>X25519MLKEM768 negotiated</small></span><span class="rule">R9</span><span class="pl safe">Safe</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="fix">
+        <div class="fh">Lock 1 · the fix <span class="p win">Config change</span></div>
+        <div class="fp">edge/nginx.conf:14</div>
+        <pre><span class="del">- ssl_ecdh_curve X25519:prime256v1;</span>
+<span class="add">+ ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;</span></pre>
+        <div class="ok">{{icon:circle-check}}Re-checked: X25519MLKEM768 negotiated · now Safe</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div class="hair"></div>
+
+<section class="run" id="run">
+  <div class="wrap grid" data-tabs>
+    <div>
+      <span class="kicker">Run it</span>
+      <h2>One binary. <span>Wherever your locks are.</span></h2>
+      <p class="sub">The website sees what the internet sees. The scanner sees the rest. Results stream live to your dashboard when you connect it.</p>
+      <div class="tabs" role="tablist" aria-label="Ways to run Rot8">
+        <button class="tab" role="tab" aria-selected="true" aria-controls="t1"><span class="ti">{{icon:code}}</span><span><b>Terminal</b><small>macOS and Linux, laptops and jump hosts</small></span></button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="t2"><span class="ti"><img src="/assets/brands/docker.svg" alt=""></span><span><b>Docker</b><small>Anywhere with a container runtime</small></span></button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="t3"><span class="ti"><img src="/assets/brands/kubernetes.svg" alt=""></span><span><b>Kubernetes</b><small>A read-only CronJob, once a day</small></span></button>
+        <button class="tab" role="tab" aria-selected="false" aria-controls="t4"><span class="ti">{{icon:git-branch}}</span><span><b>CI</b><small>Every push, in any pipeline</small></span></button>
+      </div>
+    </div>
+    <div>
+      <div class="term">
+        <div class="tbar"><span class="dots"><i></i><i></i><i></i></span><span id="tname">terminal</span><button class="copy" type="button" data-copy>{{icon:download}}<span>Copy</span></button></div>
+        <div role="tabpanel" id="t1"><pre data-cmd="curl -fsSL https://rot8.io/install.sh | sh&#10;rot8 check example.com&#10;rot8 scan --repos . --images nginx:1.27 --db postgres://db.internal:5432"><span class="pr">$</span> <span class="w">curl -fsSL <span data-origin>https://rot8.io</span>/install.sh | sh</span>
+<span class="pr">$</span> <span class="w">rot8 check example.com</span>
+<span class="pr">$</span> <span class="w">rot8 scan --repos . --images nginx:1.27 --db postgres://db.internal:5432</span>
+
+<span class="cm">  412 findings → 186 locks after merging duplicates    readiness 41/100</span>
+  <span class="r">Rotate now   9</span>  <span class="r">███</span>
+  <span class="a">Next        31</span>  <span class="a">██████████</span>
+  <span class="cm">Later      118  ████████████████████████████████████████</span>
+<span class="cm">  report: rot8-out/rot8-report.html</span></pre></div>
+        <div role="tabpanel" id="t2" hidden><pre data-cmd="docker run --rm -v &quot;$PWD:/scan:ro&quot; ghcr.io/ini8labs/rot8 scan --repos /scan"><span class="pr">$</span> <span class="w">docker run --rm -v "$PWD:/scan:ro" \
+    ghcr.io/ini8labs/rot8 scan --repos /scan</span>
+
+<span class="cm"># Stream the results to your dashboard with an agent key:</span>
+<span class="cm">#   -e ROT8_URL=<span data-origin>https://rot8.io</span> -e ROT8_KEY=r8k_…</span>
+<span class="cm"># The image includes cbomkit-theia for deeper image scans.</span></pre></div>
+        <div role="tabpanel" id="t3" hidden><pre data-cmd="kubectl create namespace rot8&#10;kubectl -n rot8 create secret generic rot8 --from-literal=key=r8k_your_agent_key&#10;kubectl apply -f https://rot8.io/kubernetes.yaml"><span class="pr">$</span> <span class="w">kubectl create namespace rot8</span>
+<span class="pr">$</span> <span class="w">kubectl -n rot8 create secret generic rot8 \
+    --from-literal=key=r8k_your_agent_key</span>
+<span class="pr">$</span> <span class="w">kubectl apply -f <span data-origin>https://rot8.io</span>/kubernetes.yaml</span>
+
+<span class="cm"># A daily CronJob. It lists pods and services,</span>
+<span class="cm"># never reads secrets, and changes nothing.</span></pre></div>
+        <div role="tabpanel" id="t4" hidden><pre data-cmd="- run: curl -fsSL https://rot8.io/install.sh | sh && echo &quot;$HOME/.local/bin&quot; >> &quot;$GITHUB_PATH&quot;&#10;- run: rot8 scan --repos .&#10;  env:&#10;    ROT8_URL: https://rot8.io&#10;    ROT8_KEY: $&#123;&#123; secrets.ROT8_KEY &#125;&#125;"><span class="cm"># .github/workflows/rot8.yml (any CI works the same way)</span>
+<span class="w">- run: curl -fsSL <span data-origin>https://rot8.io</span>/install.sh | sh \
+    && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+- run: rot8 scan --repos .
+  env:
+    ROT8_URL: <span data-origin>https://rot8.io</span>
+    ROT8_KEY: $&#123;&#123; secrets.ROT8_KEY &#125;&#125;</span></pre></div>
+      </div>
+      <div class="outs">Every run writes <code>rot8-report.html</code><code>rot8-report.json</code><code>rot8-cbom.json</code> CycloneDX 1.6</div>
+    </div>
+  </div>
+</section>
+
+<section style="padding-top:40px">
+  <div class="wrap">
+    <div class="princ">
+      <div class="pr4">{{icon:rotate-cw}}<h3>Runs once, then exits</h3><p>One binary, one run, one report. Nothing stays behind on your servers.</p></div>
+      <div class="pr4">{{icon:shield-check}}<h3>Sends no keys, no code</h3><p>Uploading is opt-in. Only the inventory leaves, with code snippets removed first.</p></div>
+      <div class="pr4"><img src="/assets/brands/github.svg" alt=""><h3>Open source, Apache-2.0</h3><p>Read exactly what it does before you run it, or build it yourself with cargo.</p></div>
+      <div class="pr4">{{icon:zap}}<h3>Real handshakes</h3><p>rustls with aws-lc-rs offers X25519MLKEM768 the same way current browsers do.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="close center">
+  <div class="halo" aria-hidden="true"></div>
+  <div class="ring" aria-hidden="true"><svg viewBox="0 0 256 256"><defs><linearGradient id="cr" gradientUnits="userSpaceOnUse" x1="0" y1="30" x2="0" y2="226"><stop offset="0" stop-color="#5aa2ff" stop-opacity=".5"/><stop offset="1" stop-color="#2563eb" stop-opacity=".15"/></linearGradient></defs><path d="{{arc}}" fill="none" stroke="url(#cr)" stroke-width="1.2"/><circle cx="128" cy="128" r="104" fill="none" stroke="#5aa2ff" stroke-opacity=".08" stroke-width=".6" stroke-dasharray="1 3"/></svg></div>
+  <div class="wrap">
+    <h2>Know where your locks are. <br><span>Rotate them in the right order.</span></h2>
+    <div class="ctas">
+      <a class="btn light big" href="#top" data-focus-check>Check a domain {{icon:arrow-right}}</a>
+      <a class="btn ghost big" href="https://ini8labs.tech/contact/">Talk to INI8 Labs about a readiness review</a>
+    </div>
+    <div class="by"><span>Rot8 is built and maintained by</span><a href="https://ini8labs.tech" aria-label="INI8 Labs">{{svg:site/art/ini8-full-dark.svg:in}}</a></div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Rot8 home">{{svg:assets/logo/rot8-wordmark-white.svg:ft}}</a>
+    <span>An open-source project by INI8 Labs · 2026</span>
+    <nav aria-label="Footer">
+      <a href="https://github.com/ini8labs/rot8">GitHub</a>
+      <a href="https://github.com/ini8labs/rot8#readme">Docs</a>
+      <a href="https://github.com/ini8labs/rot8/blob/main/docs/decision-model.md">Decision model</a>
+      <a href="https://github.com/ini8labs/rot8/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/ini8labs/rot8#privacy">Privacy</a>
+    </nav>
+  </div>
+</footer>
+
+<template id="t-lock">{{icon:lock}}</template>
+<template id="t-ok">{{icon:shield-check}}</template>
+<script>
+(() => {
+  // nav background once the page scrolls
+  const nav = document.getElementById('nav');
+  const onScroll = () => nav.classList.toggle('scrolled', scrollY > 8);
+  onScroll(); addEventListener('scroll', onScroll, { passive: true });
+
+  // commands show the address this page is served from (rot8.io, or your own dashboard)
+  if (/^https?:$/.test(location.protocol) && location.host !== 'rot8.io') {
+    document.querySelectorAll('[data-origin]').forEach(e => { e.textContent = location.origin; });
+    document.querySelectorAll('pre[data-cmd]').forEach(p => { p.dataset.cmd = p.dataset.cmd.split('https://rot8.io').join(location.origin); });
+  }
+
+  // "Check a domain" goes back to the form
+  document.querySelectorAll('[data-focus-check]').forEach(a => a.addEventListener('click', () => setTimeout(() => document.querySelector('#check input').focus({ preventScroll: true }), 450)));
+
+  // tabs + copy
+  document.querySelectorAll('[data-tabs]').forEach(box => {
+    const tabs = [...box.querySelectorAll('[role=tab]')], panels = [...box.querySelectorAll('[role=tabpanel]')];
+    const names = ['terminal', 'docker', 'kubernetes', 'ci'];
+    tabs.forEach((t, i) => t.addEventListener('click', () => {
+      tabs.forEach((x, j) => { x.setAttribute('aria-selected', String(i === j)); panels[j].hidden = i !== j; });
+      document.getElementById('tname').textContent = names[i];
+    }));
+    const copy = box.querySelector('[data-copy]');
+    copy && copy.addEventListener('click', () => {
+      const pre = box.querySelector('[role=tabpanel]:not([hidden]) pre');
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText(pre.dataset.cmd).then(() => {
+        copy.classList.add('done'); copy.lastElementChild.textContent = 'Copied';
+        setTimeout(() => { copy.classList.remove('done'); copy.lastElementChild.textContent = 'Copy'; }, 1500);
+      });
+    });
+  });
+
+  // the rotation dial: classical locks ride the ring and come out post-quantum at the arrowhead
+  const dial = document.getElementById('dial'), layer = document.getElementById('chips'), pulse = document.getElementById('pulse');
+  if (!dial || !layer) return;
+  const LOCK = document.getElementById('t-lock').innerHTML, OK = document.getElementById('t-ok').innerHTML;
+  const PAIRS = [
+    ['TLS', 'X25519', 'X25519MLKEM768'],
+    ['CODE', 'RSA-2048', 'ML-KEM-768'],
+    ['SSH', 'curve25519', 'mlkem768x25519'],
+    ['IMAGE', 'OpenSSL 3.0', 'OpenSSL 3.5'],
+    ['DB', 'no TLS', 'X25519MLKEM768'],
+    ['TLS', 'ECDHE P-256', 'X25519MLKEM768'],
+    ['CODE', 'ECDH P-256', 'ML-KEM-768'],
+  ];
+  const GATE = -49, PERIOD = 36000, R = 240;
+  const chips = PAIRS.map((p, i) => {
+    const el = document.createElement('div');
+    el.className = 'chip';
+    el.innerHTML = '<span class="tag">' + p[0] + '</span><span class="lk">' + LOCK + '</span><span class="ok">' + OK + '</span><span class="v"></span>';
+    layer.appendChild(el);
+    return { el, v: el.querySelector('.v'), p, base: i * 360 / PAIRS.length + 18, pq: null, prev: null };
+  });
+  const set = (c, pq) => { if (c.pq === pq) return; c.pq = pq; c.v.textContent = pq ? c.p[2] : c.p[1]; c.el.classList.toggle('pq', pq); };
+  let k = 1;
+  const size = () => { k = dial.clientWidth / 640; };
+  size(); addEventListener('resize', size);
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const flip = c => {
+    c.el.classList.remove('flash'); void c.el.offsetWidth; c.el.classList.add('flash');
+    pulse.classList.remove('go'); void pulse.getBoundingClientRect(); pulse.classList.add('go');
+  };
+  const frame = t => {
+    const rot = still ? 0 : (t / PERIOD) * 360;
+    for (const c of chips) {
+      const th = c.base + rot, phi = (((th - GATE) % 360) + 360) % 360;
+      if (c.prev === null) set(c, phi < 115);
+      else if (c.prev > 300 && phi < 60) { set(c, true); flip(c); }
+      else if (c.prev < 115 && phi >= 115) set(c, false);
+      let o = 1;
+      if (phi >= 92 && phi < 115) o = 1 - (phi - 92) / 23;
+      else if (phi >= 115 && phi < 132) o = 0;
+      else if (phi >= 132 && phi < 155) o = (phi - 132) / 23;
+      const a = th * Math.PI / 180;
+      c.el.style.transform = 'translate(' + (320 * k + R * k * Math.cos(a)).toFixed(1) + 'px,' + (280 * k + R * k * Math.sin(a)).toFixed(1) + 'px) translate(-50%,-50%)';
+      c.el.style.opacity = o.toFixed(3);
+      c.prev = phi;
+    }
+    if (!still) requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
