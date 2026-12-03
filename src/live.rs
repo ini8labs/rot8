@@ -57,9 +57,24 @@ pub fn push(live: &Live, id: &str, mut ev: serde_json::Value) {
     }
 }
 
-/// The run currently in progress for a workspace, if any: (run id, target).
+/// The run currently in progress for a workspace, if any: (run id, target). With several, the newest.
 pub fn running(live: &Live, ws: i64) -> Option<(String, String)> {
-    live.lock().unwrap().iter().find(|(_, r)| r.ws == ws && !r.done).map(|(k, r)| (k.clone(), r.target.clone()))
+    live.lock().unwrap().iter().filter(|(_, r)| r.ws == ws && !r.done).max_by(|a, b| a.1.started_ms.cmp(&b.1.started_ms).then_with(|| a.0.cmp(b.0)))
+        .map(|(k, r)| (k.clone(), r.target.clone()))
+}
+
+/// Number fields the live page writes into HTML as they come.
+const NUMERIC: [&str; 9] = ["count", "candidates", "files", "assets", "left_out", "findings", "mb", "score", "locks"];
+/// Fields only the server writes (the done event after an upload); the live page renders them as HTML.
+const SERVER_ONLY: [&str; 3] = ["ring", "top", "dashboard"];
+
+/// An event as posted by the scanner, made safe for the live page: objects only, no server-only
+/// fields, and number fields only when they are numbers.
+fn sanitize(ev: serde_json::Value) -> Option<serde_json::Value> {
+    let serde_json::Value::Object(mut o) = ev else { return None };
+    for k in SERVER_ONLY { o.remove(k); }
+    for k in NUMERIC { if o.get(k).is_some_and(|v| !v.is_number()) { o.remove(k); } }
+    Some(serde_json::Value::Object(o))
 }
 
 #[derive(Deserialize)]
@@ -73,8 +88,13 @@ pub async fn create(State(s): State<DashState>, headers: HeaderMap, Json(n): Jso
     let id = hex::encode(rand::random::<[u8; 8]>());
     let (tx, _) = broadcast::channel(1024);
     let mut l = s.live.lock().unwrap();
-    // keep memory bounded: drop finished runs beyond the newest 50
-    if l.len() > 50 { let old: Vec<String> = l.iter().filter(|(_, r)| r.done).map(|(k, _)| k.clone()).take(l.len() - 50).collect(); for k in old { l.remove(&k); } }
+    // keep memory bounded: drop the oldest finished runs beyond 50
+    if l.len() > 50 {
+        let mut old: Vec<(u128, String)> = l.iter().filter(|(_, r)| r.done).map(|(k, r)| (r.started_ms, k.clone())).collect();
+        old.sort();
+        let n = l.len() - 50;
+        for (_, k) in old.into_iter().take(n) { l.remove(&k); }
+    }
     l.insert(id.clone(), Run { ws, view: view.clone(), target: n.target.chars().take(200).collect(), mode: n.mode.chars().take(20).collect(),
                                started: crate::now_string(), started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
                                events: vec![], done: false, tx });
@@ -84,7 +104,7 @@ pub async fn create(State(s): State<DashState>, headers: HeaderMap, Json(n): Jso
 pub async fn events(State(s): State<DashState>, Path(id): Path<String>, headers: HeaderMap, Json(evs): Json<Vec<serde_json::Value>>) -> Response {
     let Some((ws, _)) = auth_ws(&s.db, &headers) else { return StatusCode::UNAUTHORIZED.into_response() };
     if s.live.lock().unwrap().get(&id).map(|r| r.ws) != Some(ws) { return StatusCode::NOT_FOUND.into_response(); }
-    for e in evs.into_iter().take(2000) { push(&s.live, &id, e); }
+    for e in evs.into_iter().take(2000).filter_map(sanitize) { push(&s.live, &id, e); }
     StatusCode::NO_CONTENT.into_response()
 }
 

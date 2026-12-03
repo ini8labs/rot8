@@ -59,10 +59,6 @@ pub fn ws_for(db: &Db, view: &str, user: &crate::auth::User) -> Option<Ws> {
         params![view, user.id], |r| Ok(Ws { id: r.get(0)?, name: r.get(1)?, view: r.get(2)? })).optional().ok().flatten()
 }
 
-pub fn ws_by_view(db: &Db, view: &str) -> Option<Ws> {
-    db.lock().unwrap().query_row("SELECT id, name, view FROM workspaces WHERE view = ?1", params![view], |r| Ok(Ws { id: r.get(0)?, name: r.get(1)?, view: r.get(2)? })).optional().ok().flatten()
-}
-
 fn scans(db: &Db, ws: i64) -> Vec<(i64, String, String, u32, Report)> {
     let c = db.lock().unwrap();
     let mut st = c.prepare("SELECT id, at, target, score, json FROM scans WHERE ws = ?1 ORDER BY id DESC").unwrap();
@@ -115,7 +111,7 @@ fn shell(ws: &Ws, active: &str, nlocks: usize, nscans: usize, body: &str) -> Htm
     let nav = [item("Overview", format!("/app/w/{v}"), None), item("Locks", format!("/app/w/{v}/locks"), Some(nlocks)),
                item("Decision model", format!("/app/w/{v}/rules"), None), item("Scans", format!("/app/w/{v}/scans"), Some(nscans)),
                item("Agents", format!("/app/w/{v}/agents"), None), item("Get started", format!("/app/w/{v}/start"), None)].concat();
-    let initial = ws.name.chars().next().unwrap_or('W').to_ascii_uppercase();
+    let initial = esc(&ws.name.chars().next().unwrap_or('W').to_ascii_uppercase().to_string());
     page(&ws.name, &format!(r#"<div class="app"><aside class="side"><a href="/app/w/{v}" aria-label="Rot8" style="padding:0 10px">{logo}</a>
 <div class="ws"><i>{initial}</i><div><b>{name}</b><span>Workspace</span></div><span style="margin-left:auto">{chev}</span></div><nav class="nav">{nav}</nav>
 <div class="help"><img src="/assets/brands/ini8.svg" alt="INI8 Labs" style="height:15px;display:block;margin-bottom:12px"><b>Need a hand rotating?</b>INI8 Labs engineers can work through the plan with your team.<br><a href="/#review" style="font-weight:600">Book a readiness review →</a></div>
@@ -144,7 +140,7 @@ fn places_inline(places: &[Place]) -> String {
     let mut kinds: Vec<&str> = vec![];
     for p in places { if !kinds.contains(&p.kind.as_str()) { kinds.push(&p.kind); } }
     kinds.iter().map(|k| format!("<span style=\"display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--body)\">{}{}</span>",
-        crate::ui::icon(crate::ui::place_icon(k), 14, "#606781"), if *k == "Outside" { "Outside" } else { k })).collect()
+        crate::ui::icon(crate::ui::place_icon(k), 14, "#606781"), esc(k))).collect()
 }
 
 /// The canvas's deadline strip: today, 2030 (deprecated), 2035 (disallowed).
@@ -160,7 +156,7 @@ fn deadlines(safe: usize, total: usize) -> String {
 
 fn short_date(at: &str) -> String {
     let p: Vec<&str> = at.split(',').next().unwrap_or(at).split_whitespace().collect();
-    match p.as_slice() { [d, m, ..] => format!("{d} {}", &m[..m.len().min(3)]), _ => at.to_string() }
+    match p.as_slice() { [d, m, ..] => format!("{d} {}", m.chars().take(3).collect::<String>()), _ => at.to_string() }
 }
 
 // ------------------------------------------------------------------ handlers
@@ -179,11 +175,6 @@ pub async fn create(State(db): State<Db>, user: crate::auth::User, Form(f): Form
     c.execute("INSERT INTO members (ws, user_id, role) VALUES (?1, ?2, 'owner')", params![id, user.id]).ok();
     drop(c);
     Redirect::to(&format!("/app/w/{view}/start")).into_response()
-}
-
-#[derive(Deserialize)]
-pub struct KeyQ {
-    key: Option<String>,
 }
 
 pub async fn upload_page(Path(view): Path<String>) -> Response {
@@ -207,7 +198,8 @@ pub async fn upload(State(db): State<Db>, State(live): State<crate::live::Live>,
     let json = serde_json::to_string(&r).unwrap_or_default();
     db.lock().unwrap().execute("INSERT INTO scans (ws, at, target, mode, score, now, next, later, vendor, safe, locks, findings, json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![ws, r.when, r.target, r.mode, r.score, c.now as i64, c.next as i64, c.later as i64, c.vendor as i64, c.safe as i64, r.locks.len() as i64, r.findings as i64, json]).ok();
-    if let Some(run) = headers.get("x-rot8-run").and_then(|h| h.to_str().ok()) {
+    // only a run of this workspace: another workspace's key must not finish it or write into its live view
+    if let Some(run) = headers.get("x-rot8-run").and_then(|h| h.to_str().ok()).filter(|id| live.lock().unwrap().get(*id).is_some_and(|x| x.ws == ws)) {
         crate::live::push(&live, run, serde_json::json!({"t": "done", "score": r.score, "locks": r.locks.len(), "findings": r.findings, "ring": ring(r.score),
             "counts": {"now": c.now, "next": c.next, "later": c.later, "vendor": c.vendor, "safe": c.safe}, "dashboard": format!("/app/w/{view}"),
             "top": r.locks.iter().enumerate().filter(|(_, l)| l.priority != Prio::Safe).take(4).map(|(i, l)| serde_json::json!({"i": i, "title": l.title, "what": l.what,
@@ -229,7 +221,7 @@ pub async fn overview(State(db): State<Db>, user: crate::auth::User, State(live)
         return if banner.is_empty() { empty(&ws, "Overview") } else { shell(&ws, "Overview", 0, 0, &format!("<h1>{}</h1>{banner}<p class=\"leadx\">The first scan is running. Results land here when it finishes.</p>", esc(&ws.name))).into_response() };
     };
     let c = &r.counts;
-    let total: usize = FILL.iter().map(|(p, _, _)| count(c, *p)).sum::<usize>().max(1);
+    let total: usize = FILL.iter().map(|(p, _, _)| count(c, *p)).sum::<usize>();
     let bar = FILL.iter().filter(|(p, _, _)| count(c, *p) > 0).map(|(p, col, _)| format!("<div style=\"flex:{} 1 0;background:{col}\" title=\"{}\"></div>", count(c, *p), p.label())).collect::<String>();
     let leg = FILL.iter().map(|(p, col, name)| format!("<div><span><i style=\"background:{col}\"></i>{name}</span><b>{}</b></div>", count(c, *p))).collect::<String>();
     let quick = r.locks.iter().filter(|l| l.priority == Prio::Now && (l.fix == "Quick win" || l.fix == "Config change")).count();
@@ -430,4 +422,4 @@ pub async fn cbom(State(db): State<Db>, user: crate::auth::User, Path(view): Pat
 
 #[cfg(test)]
 #[path = "tests/dash.rs"]
-mod suite;
+pub(crate) mod suite;
