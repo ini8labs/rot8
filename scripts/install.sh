@@ -1,9 +1,13 @@
 #!/bin/sh
 # Installs the Rot8 agent: https://github.com/ini8labs/rot8
-#   curl -fsSL __ROT8_URL__/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/ini8labs/rot8/main/scripts/install.sh | sh
+# (or from your dashboard: curl -fsSL https://<your-dashboard>/install.sh | sh)
 # Downloads the build for this machine from GitHub releases, checks its SHA-256, and puts `rot8`
 # in /usr/local/bin (or ~/.local/bin when that is not writable). Nothing else is changed.
 set -eu
+# the dashboard that served this script fills this in; fetched from GitHub it falls back to rot8.io
+DASH="__ROT8_URL__"
+case "$DASH" in __*) DASH="https://rot8.io" ;; esac
 REL="https://github.com/ini8labs/rot8/releases/latest/download"
 os=$(uname -s); arch=$(uname -m)
 case "$os-$arch" in
@@ -28,4 +32,4 @@ echo "Installed $dir/rot8 ($("$dir/rot8" --version))"
 case ":$PATH:" in *":$dir:"*) ;; *) echo "Add it to your PATH:  export PATH=\"$dir:\$PATH\"" ;; esac
 echo
 echo "Next, connect this machine to your dashboard:"
-echo "  rot8 login --url __ROT8_URL__"
+echo "  rot8 login --url $DASH"
