@@ -6,6 +6,7 @@ mod live;
 mod onboard;
 mod progress;
 mod engines;
+mod reach;
 mod files;
 mod imageinfo;
 mod kube;
@@ -145,14 +146,28 @@ pub fn now_string() -> String {
     format!("{} {} {}, {:02}:{:02} UTC", t.day(), t.month(), t.year(), t.hour(), t.minute())
 }
 
-async fn probe_all(hosts: &[discover::HostInfo]) -> Vec<Endpoint> {
+/// How a host is dialled: by name (any reach: the system resolves it, as a browser would), or, on
+/// the website, only to its vetted public addresses, IPv4 first (None: nothing allowed, not probed).
+fn dial(h: &discover::HostInfo, reach: reach::Reach) -> Option<Option<Vec<std::net::IpAddr>>> {
+    match reach {
+        reach::Reach::Any => Some(None),
+        reach::Reach::PublicOnly => {
+            let mut ips = reach.vet(&h.ips);
+            ips.sort_by_key(|ip| ip.is_ipv6());
+            (!ips.is_empty()).then_some(Some(ips))
+        }
+    }
+}
+
+async fn probe_all(hosts: &[discover::HostInfo], reach: reach::Reach) -> Vec<Endpoint> {
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let mut tasks = vec![];
     for h in hosts.iter().cloned() {
+        let Some(addrs) = dial(&h, reach) else { continue };
         let sem = sem.clone();
         tasks.push(tokio::spawn(async move {
             let _p = sem.acquire().await;
-            let mut e = tls::probe(&h.name, 443).await;
+            let mut e = match &addrs { None => tls::probe(&h.name, 443).await, Some(ips) => tls::probe_at(&h.name, ips, 443).await };
             e.ip = h.ips.first().map(|i| i.to_string()).unwrap_or_default();
             e.provider = h.provider.as_ref().map(|p| p.0.clone());
             e.managed = h.provider.as_ref().map(|p| p.1).unwrap_or(false);
@@ -169,11 +184,12 @@ async fn probe_all(hosts: &[discover::HostInfo]) -> Vec<Endpoint> {
 
 /// The outside check: discover hostnames, probe them in parallel, then probe any new names found
 /// inside the certificates. Mail (MX) handled by a known provider becomes a vendor finding.
-pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_osint: bool, limit: usize) -> (Vec<Endpoint>, Vec<Finding>, EngineRun, Vec<String>) {
+/// `reach` is `Any` for the CLI (users check their own networks) and `PublicOnly` for the website.
+pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_osint: bool, limit: usize, reach: reach::Reach) -> (Vec<Endpoint>, Vec<Finding>, EngineRun, Vec<String>) {
     let t = Instant::now();
     progress::emit(serde_json::json!({"t": "stage", "id": "discovery", "status": "start", "label": format!("Finding public hostnames for {domain}")}));
     progress::emit(serde_json::json!({"t": "now", "text": format!("Finding public hostnames for {domain}"), "sub": "Certificate logs, passive DNS, 300 common names, the site's own links"}));
-    let disc = discover::discover(domain, extra, use_osint).await;
+    let disc = discover::discover(domain, extra, use_osint, reach).await;
     let mut hosts = disc.hosts.clone();
     let skipped = hosts.len().saturating_sub(limit);
     hosts.truncate(limit);
@@ -181,14 +197,14 @@ pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_o
     progress::emit(serde_json::json!({"t": "stage", "id": "discovery", "status": "done"}));
     progress::emit(serde_json::json!({"t": "stage", "id": "endpoints", "status": "start", "label": format!("Handshakes with {} hosts", hosts.len())}));
     progress::emit(serde_json::json!({"t": "now", "text": format!("Checking {} public endpoints of {domain}", hosts.len()), "sub": "Two TLS handshakes each: hybrid post-quantum only, then classical"}));
-    let mut eps = probe_all(&hosts).await;
+    let mut eps = probe_all(&hosts, reach).await;
     // second round: names listed inside the certificates we just saw
     let seen: std::collections::BTreeSet<String> = disc.hosts.iter().map(|h| h.name.clone()).collect();
     let sans: Vec<String> = eps.iter().filter_map(|e| e.cert.as_ref()).flat_map(|c| c.sans.clone())
         .filter(|n| !n.starts_with('*') && !seen.contains(n)).collect::<std::collections::BTreeSet<_>>().into_iter().take(limit.saturating_sub(hosts.len())).collect();
-    let more = discover::resolve_more(domain, &sans).await;
+    let more = discover::resolve_more(domain, &sans, reach).await;
     let n_more = more.len();
-    eps.extend(probe_all(&more).await);
+    eps.extend(probe_all(&more, reach).await);
     for h in ssh_hosts {
         let e = ssh::probe(h, 22).await;
         progress::emit(serde_json::json!({"t": "endpoint", "host": e.host, "port": 22, "protocol": "SSH", "kx": e.kx, "pq": e.pq, "provider": null, "error": e.error}));
@@ -206,8 +222,9 @@ pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_o
     }
     let mut notes = vec![];
     let src = disc.per_source.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
-    notes.push(format!("Hostnames: {} candidate names, {} resolved ({src}){}{}{}.", disc.candidates, disc.hosts.len(),
+    notes.push(format!("Hostnames: {} candidate names, {} resolved ({src}){}{}{}{}.", disc.candidates, disc.hosts.len(),
         if n_more > 0 { format!(", plus {n_more} from certificate names") } else { String::new() },
+        if disc.not_public > 0 { format!("; {} resolved only to private or reserved addresses and were not checked", disc.not_public) } else { String::new() },
         if disc.wildcard { "; wildcard DNS detected, guessed names on the wildcard address were dropped" } else { "" },
         if skipped > 0 { format!("; {skipped} more hostnames not checked (limit {limit})") } else { String::new() }));
     if disc.mx.iter().any(|m| m.provider.is_none()) {
@@ -547,7 +564,7 @@ async fn main() -> anyhow::Result<()> {
             term::start_spinner();
             let live = go_live(&d, "check", &upload, &key, yes, no_upload).await;
             progress::emit(serde_json::json!({"t": "plan", "domain": d, "repos": [], "images": []}));
-            let (eps, f, run, notes) = outside(&d, &hosts, &ssh, !no_ct, limit).await;
+            let (eps, f, run, notes) = outside(&d, &hosts, &ssh, !no_ct, limit, reach::Reach::Any).await;
             term::engine(&run);
             let r = build_report(&d, "check", eps, f, vec![run], notes, data_years);
             write_out(&r, &out)?;
@@ -584,7 +601,7 @@ async fn main() -> anyhow::Result<()> {
             if let Some(d) = &domain {
                 let d = discover::clean(d);
                 anyhow::ensure!(discover::valid_domain(&d), "not a domain: {d}");
-                let (e, f, run, n) = outside(&d, &hosts, &ssh, !no_ct, limit).await;
+                let (e, f, run, n) = outside(&d, &hosts, &ssh, !no_ct, limit, reach::Reach::Any).await;
                 term::engine(&run);
                 eps = e; engines.push(run); notes.extend(n); outside_findings = f;
             }

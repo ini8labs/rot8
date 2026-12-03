@@ -886,3 +886,59 @@ async fn direct_tls_databases_name_the_database_in_the_protocol() {
     assert_ok(&ep);
     assert_eq!((ep.db.as_str(), ep.protocol.as_str(), ep.kx.as_str()), ("Redis", "Redis · TLS 1.3", "ECDHE P-256"));
 }
+
+// ---------- connecting to vetted addresses (the website) ----------
+
+/// A TLS server on 127.0.0.1 that reports the server name (SNI) of every handshake.
+async fn sni_server(cfg: Arc<ServerConfig>) -> (u16, mpsc::UnboundedReceiver<Option<String>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (cfg, tx) = (cfg.clone(), tx.clone());
+            tokio::spawn(async move {
+                if let Ok(mut t) = tokio_rustls::TlsAcceptor::from(cfg).accept(s).await {
+                    let _ = tx.send(t.get_ref().1.server_name().map(String::from));
+                    let mut b = [0u8; 1024];
+                    while let Ok(1..) = t.read(&mut b).await {}
+                }
+            });
+        }
+    });
+    (port, rx)
+}
+
+#[tokio::test]
+async fn probe_at_connects_to_the_given_address_and_names_the_host_without_resolving_it() {
+    // ".invalid" never resolves (RFC 6761): the probe can only succeed by dialling the address it was given
+    let (port, mut sni) = sni_server(tls13(&[kx_group::X25519MLKEM768, kx_group::X25519], &ecdsa())).await;
+    let host = "www.rot8-probe.invalid";
+    let ep = tokio::time::timeout(GUARD, probe_at(host, &["127.0.0.1".parse().unwrap()], port)).await.expect("the probe must finish on its own");
+    assert_eq!(ep.error, None, "{ep:?}");
+    assert_eq!((ep.host.as_str(), ep.port, ep.pq), (host, port, true));
+    for _ in 0..2 {
+        let name = tokio::time::timeout(GUARD, sni.recv()).await.expect("the server saw both handshakes").unwrap();
+        assert_eq!(name.as_deref(), Some(host), "both handshakes send the host name as SNI");
+    }
+    // probing the name itself fails: there is nothing to resolve it to
+    let by_name = tokio::time::timeout(GUARD, probe(host, port)).await.unwrap();
+    assert!(by_name.error.is_some());
+}
+
+#[tokio::test]
+async fn probe_at_reports_a_closed_port_on_the_given_address() {
+    let refused = closed_port().await;
+    let ep = tokio::time::timeout(GUARD, probe_at("api.rot8-probe.invalid", &["127.0.0.1".parse().unwrap()], refused)).await.unwrap();
+    assert_eq!(ep.error.as_deref(), Some("Connection refused"));
+    assert!(ep.cert.is_none());
+}
+
+#[tokio::test]
+async fn probe_at_with_no_addresses_connects_nowhere() {
+    let (port, mut sni) = sni_server(tls13(&[kx_group::X25519], &ecdsa())).await;
+    let ep = tokio::time::timeout(GUARD, probe_at("localhost", &[], port)).await.unwrap();
+    assert!(ep.error.is_some(), "{ep:?}");
+    assert!(ep.cert.is_none());
+    assert!(tokio::time::timeout(Duration::from_millis(200), sni.recv()).await.is_err(), "no handshake reached the server");
+}

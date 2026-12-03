@@ -33,6 +33,7 @@ pub type Live = Arc<Mutex<HashMap<String, Run>>>;
 pub struct DashState {
     pub db: Db,
     pub live: Live,
+    pub config: Arc<crate::auth::Config>,
 }
 
 impl FromRef<DashState> for Db {

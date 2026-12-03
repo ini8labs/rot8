@@ -29,10 +29,31 @@ impl Resp {
     pub fn json(&self) -> serde_json::Value { serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null) }
 }
 
+/// The configuration every in-process test runs with, whatever the developer's environment holds:
+/// the local default address, no Google sign-in, no email service, and endpoints on the discard
+/// port of 127.0.0.1, so nothing can reach Google or Resend even if a test turns them on.
+pub fn test_config() -> crate::auth::Config {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crate::auth::Config {
+        base_url: "http://localhost:8088".into(),
+        google: None,
+        google_token_url: "http://127.0.0.1:9/token".into(),
+        google_userinfo_url: "http://127.0.0.1:9/userinfo".into(),
+        mail: None,
+        resend_url: "http://127.0.0.1:9/emails".into(),
+        http: reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap(),
+    }
+}
+
 impl TestApp {
     pub fn new() -> Self {
+        Self::with_config(test_config())
+    }
+
+    /// The app with a given configuration (start from `test_config()`).
+    pub fn with_config(config: crate::auth::Config) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::server::state(dir.path().join("rot8-test.db").to_str().unwrap()).unwrap();
+        let state = crate::server::state(dir.path().join("rot8-test.db").to_str().unwrap(), config).unwrap();
         TestApp { router: crate::server::router(state.clone()), state, dir }
     }
 
@@ -41,15 +62,16 @@ impl TestApp {
     /// A user with a live session: returns (user id, "rot8_session=..." cookie).
     pub fn user(&self, email: &str) -> (i64, String) {
         let id = crate::auth::upsert_user(&self.state.db, email, "", None);
-        let c = crate::auth::session_cookie(id, &self.state.db);
+        let c = crate::auth::session_cookie(id, &self.state.db, &self.state.config);
         (id, c.split(';').next().unwrap().to_string())
     }
 
     /// A workspace owned by `user_id`: returns (workspace id, legacy upload key, view token).
+    /// Only the key's hash is stored, as the app does.
     pub fn workspace(&self, user_id: i64, name: &str) -> (i64, String, String) {
-        let (key, view) = (format!("r8k_{}", hex::encode(rand::random::<[u8; 16]>())), hex::encode(rand::random::<[u8; 16]>()));
+        let ((key, stored), view) = (crate::dash::new_upload_key(), hex::encode(rand::random::<[u8; 16]>()));
         let c = self.state.db.lock().unwrap();
-        c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![name, key, view, crate::now_string()]).unwrap();
+        c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![name, stored, view, crate::now_string()]).unwrap();
         let id = c.last_insert_rowid();
         c.execute("INSERT INTO members (ws, user_id, role) VALUES (?1, ?2, 'owner')", rusqlite::params![id, user_id]).unwrap();
         (id, key, view)
@@ -82,6 +104,44 @@ impl TestApp {
         if let Some(a) = auth.as_deref() { h.push(("authorization", a)); }
         self.send(Method::POST, path, &h, serde_json::to_vec(json).unwrap()).await
     }
+}
+
+impl TestApp {
+    /// The single number an SQL query returns (a count, usually).
+    pub fn count(&self, sql: &str) -> i64 {
+        self.db().lock().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// True when `needle` appears in any value of any table (text, blob or number).
+    pub fn db_contains(&self, needle: &str) -> bool {
+        use rusqlite::types::Value;
+        let c = self.db().lock().unwrap();
+        let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+        for tb in tables {
+            let mut st = c.prepare(&format!("SELECT * FROM \"{tb}\"")).unwrap();
+            let n = st.column_count();
+            let mut rows = st.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                for i in 0..n {
+                    let s = match r.get::<_, Value>(i).unwrap() {
+                        Value::Text(s) => s,
+                        Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
+                        Value::Integer(v) => v.to_string(),
+                        Value::Real(v) => v.to_string(),
+                        Value::Null => continue,
+                    };
+                    if s.contains(needle) { return true; }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Percent-encodes everything but ASCII letters and digits (form bodies and query strings).
+pub fn form_enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// A self-signed certificate and key for `names` (generated at test time; no key material is committed).

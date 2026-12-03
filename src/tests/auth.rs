@@ -25,37 +25,7 @@ fn cookies(r: &Resp) -> Vec<String> {
     r.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_string()).collect()
 }
 
-fn count(t: &TestApp, sql: &str) -> i64 {
-    t.db().lock().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
-}
-
 fn random_hex() -> String { hex::encode(rand::random::<[u8; 16]>()) }
-
-/// True when `needle` appears in any value of any table (text, blob or number).
-fn db_contains(t: &TestApp, needle: &str) -> bool {
-    use rusqlite::types::Value;
-    let c = t.db().lock().unwrap();
-    let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap()
-        .query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
-    for tb in tables {
-        let mut st = c.prepare(&format!("SELECT * FROM \"{tb}\"")).unwrap();
-        let n = st.column_count();
-        let mut rows = st.query([]).unwrap();
-        while let Some(r) = rows.next().unwrap() {
-            for i in 0..n {
-                let s = match r.get::<_, Value>(i).unwrap() {
-                    Value::Text(s) => s,
-                    Value::Blob(b) => String::from_utf8_lossy(&b).into_owned(),
-                    Value::Integer(v) => v.to_string(),
-                    Value::Real(v) => v.to_string(),
-                    Value::Null => continue,
-                };
-                if s.contains(needle) { return true; }
-            }
-        }
-    }
-    false
-}
 
 /// Sends a request built by hand (for header values TestApp's &str helpers cannot carry).
 async fn send_raw(t: &TestApp, req: Request<Body>) -> Resp {
@@ -443,19 +413,19 @@ async fn email_link_is_shown_locally_and_signs_in_exactly_once() {
     let token = link_token(&r.body);
     assert_eq!(token.len(), 64);
     assert!(r.body.contains(&format!("{BASE}/auth/email/verify?token={token}")));
-    assert_eq!(count(&t, "SELECT count(*) FROM magic"), 1);
-    assert!(!db_contains(&t, &token), "only the token's hash is stored");
+    assert_eq!(t.count("SELECT count(*) FROM magic"), 1);
+    assert!(!t.db_contains(&token), "only the token's hash is stored");
 
     let first = t.get(&format!("/auth/email/verify?token={token}"), None).await;
     assert_eq!((first.status, first.location().as_str()), (StatusCode::SEE_OTHER, "/app"));
     let c = request_cookie(&first);
     assert!(signed_in_with(&t, &c).await);
-    assert_eq!(count(&t, "SELECT count(*) FROM users WHERE email = 'ada@example.com'"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM users WHERE email = 'ada@example.com'"), 1);
 
     let again = t.get(&format!("/auth/email/verify?token={token}"), None).await;
     assert_eq!((again.status, again.location().as_str()), (StatusCode::SEE_OTHER, LINK_USED));
     assert!(cookies(&again).is_empty(), "a used link signs nobody in");
-    assert_eq!(count(&t, "SELECT count(*) FROM sessions"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM sessions"), 1);
 }
 
 #[tokio::test]
@@ -495,7 +465,7 @@ async fn unknown_and_malformed_sign_in_tokens_are_refused() {
         assert!(cookies(&r).is_empty());
     }
     assert_eq!(t.get("/auth/email/verify", None).await.status, StatusCode::BAD_REQUEST);
-    assert_eq!(count(&t, "SELECT count(*) FROM users"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM users"), 0);
 }
 
 #[tokio::test]
@@ -510,7 +480,7 @@ async fn expired_or_used_sign_in_links_are_refused() {
         assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, LINK_USED));
         assert!(cookies(&r).is_empty());
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM users"), 0, "refused links create no account");
+    assert_eq!(t.count("SELECT count(*) FROM users"), 0, "refused links create no account");
     let r = t.get(&format!("/auth/email/verify?token={fresh}"), None).await;
     assert_eq!(r.location(), "/app/w/x", "the control row in the same table works");
 }
@@ -536,7 +506,7 @@ async fn email_link_clicked_many_times_at_once_signs_in_only_once() {
         k
     }).await.expect("all clicks answered");
     assert_eq!(signed, 1);
-    assert_eq!(count(&t, "SELECT count(*) FROM sessions"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM sessions"), 1);
 }
 
 #[tokio::test]
@@ -546,7 +516,7 @@ async fn email_address_is_trimmed_and_lowercased() {
     assert!(r.body.contains(">ada@example.com</b>"));
     let token = link_token(&r.body);
     t.get(&format!("/auth/email/verify?token={token}"), None).await;
-    assert_eq!(count(&t, "SELECT count(*) FROM users WHERE email = 'ada@example.com'"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM users WHERE email = 'ada@example.com'"), 1);
 }
 
 #[tokio::test]
@@ -556,7 +526,7 @@ async fn malformed_email_addresses_are_refused() {
         let r = ask_link(&t, e, None).await;
         assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, NOT_AN_EMAIL), "{e:?}");
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM magic"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM magic"), 0);
 }
 
 #[tokio::test]
@@ -587,7 +557,7 @@ async fn sign_in_links_are_limited_to_five_an_hour_per_address() {
         let r = ask_link(&t, e, None).await;
         assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, TOO_MANY), "{e}");
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM magic"), 5);
+    assert_eq!(t.count("SELECT count(*) FROM magic"), 5);
     assert_eq!(ask_link(&t, "grace@example.com", None).await.status, StatusCode::OK, "the limit is per address");
 }
 
@@ -612,7 +582,7 @@ async fn email_form_posted_from_another_site_is_refused() {
         let r = t.post_form("/auth/email", "email=ada%40example.com", None, Some(o)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "Origin {o}");
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM magic"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM magic"), 0);
 }
 
 #[tokio::test]
@@ -631,7 +601,7 @@ async fn unreadable_origin_header_is_refused_not_ignored() {
         .header("origin", HeaderValue::from_bytes("https://évil.example".as_bytes()).unwrap())
         .body(Body::from("email=ada%40example.com")).unwrap();
     assert_eq!(send_raw(&t, req).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(count(&t, "SELECT count(*) FROM magic"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM magic"), 0);
 }
 
 // ------------------------------------------------------------------ sessions
@@ -679,7 +649,7 @@ async fn signout_ends_only_this_session_and_clears_the_cookie() {
     assert_eq!(cookies(&r), ["rot8_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"]);
     assert!(!signed_in_with(&t, &c).await, "the same cookie no longer works");
     assert!(signed_in_with(&t, &other).await, "the user's other device stays signed in");
-    assert_eq!(count(&t, "SELECT count(*) FROM sessions"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM sessions"), 1);
 }
 
 #[tokio::test]
@@ -723,7 +693,7 @@ async fn google_callback_without_a_client_signs_nobody_in() {
         assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, NO_GOOGLE), "{q}");
         assert!(cookies(&r).is_empty());
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM users"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM users"), 0);
 }
 
 // ------------------------------------------------------------------ accounts
@@ -742,14 +712,14 @@ async fn first_user_claims_workspaces_without_members_and_the_second_does_not() 
     let first = upsert_user(t.db(), "first@example.com", "", None);
     let mine: Vec<i64> = workspaces_of(t.db(), first).into_iter().map(|w| w.0).collect();
     assert_eq!(mine, [old1, old2]);
-    assert_eq!(count(&t, &format!("SELECT count(*) FROM members WHERE user_id = {first} AND role = 'owner'")), 2);
+    assert_eq!(t.count(&format!("SELECT count(*) FROM members WHERE user_id = {first} AND role = 'owner'")), 2);
 
     let later = ws("Made later");
     let second = upsert_user(t.db(), "second@example.com", "", None);
     assert!(workspaces_of(t.db(), second).is_empty());
-    assert_eq!(count(&t, &format!("SELECT count(*) FROM members WHERE ws = {later}")), 0, "nobody claims it");
+    assert_eq!(t.count(&format!("SELECT count(*) FROM members WHERE ws = {later}")), 0, "nobody claims it");
     assert_eq!(upsert_user(t.db(), "first@example.com", "", None), first);
-    assert_eq!(count(&t, &format!("SELECT count(*) FROM members WHERE ws = {later}")), 0, "signing in again claims nothing new");
+    assert_eq!(t.count(&format!("SELECT count(*) FROM members WHERE ws = {later}")), 0, "signing in again claims nothing new");
 }
 
 #[test]
@@ -761,7 +731,7 @@ fn upsert_user_finds_one_account_per_address_and_fills_details_once() {
     let (email, name, sub): (String, String, Option<String>) = t.db().lock().unwrap()
         .query_row("SELECT email, name, google_sub FROM users WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!((email.as_str(), name.as_str(), sub.as_deref()), ("ada@example.com", "Ada Lovelace", Some("sub-2")));
-    assert_eq!(count(&t, "SELECT count(*) FROM users"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM users"), 1);
     assert_ne!(upsert_user(t.db(), "grace@example.com", "", None), id);
 }
 
@@ -782,7 +752,7 @@ async fn device_start_returns_codes_and_a_verify_link() {
         params![hash(code)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!((name.as_str(), status.as_str()), ("build-01", "pending"));
     assert!((expires - (now() + 900)).abs() <= 5);
-    assert!(!db_contains(&t, code), "the device code is stored hashed");
+    assert!(!t.db_contains(code), "the device code is stored hashed");
 }
 
 #[tokio::test]
@@ -824,10 +794,10 @@ async fn approved_device_gets_its_key_exactly_once_and_only_as_a_hash() {
 
     let (kws, label): (i64, String) = t.db().lock().unwrap().query_row("SELECT ws, label FROM keys WHERE key_hash = ?1", params![hash(&key)], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((kws, label.as_str()), (ws_id, "build-01"));
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 1);
     assert_eq!(device_status(&t, &uc), "delivered");
-    assert!(!db_contains(&t, &key), "the raw key is nowhere in the database once delivered");
-    assert!(!db_contains(&t, &key[4..]));
+    assert!(!t.db_contains(&key), "the raw key is nowhere in the database once delivered");
+    assert!(!t.db_contains(&key[4..]));
 }
 
 #[tokio::test]
@@ -838,10 +808,10 @@ async fn approved_key_is_kept_in_plain_text_only_until_the_agent_collects_it() {
     let (_, _, view) = t.workspace(uid, "Lab");
     decide_device(&t, &c, &uc, Some(&view), "approve", None).await;
     let held: String = t.db().lock().unwrap().query_row("SELECT key FROM devices WHERE user_code = ?1", params![uc], |r| r.get(0)).unwrap();
-    assert!(db_contains(&t, &held), "db_contains finds a key that is there");
+    assert!(t.db_contains(&held), "db_contains finds a key that is there");
     let key = poll_device(&t, &code).await["key"].as_str().unwrap().to_string();
     assert_eq!(key, held);
-    assert!(!db_contains(&t, &key));
+    assert!(!t.db_contains(&key));
 }
 
 #[tokio::test]
@@ -856,7 +826,7 @@ async fn device_key_authorizes_uploads_until_it_is_revoked() {
     let up = t.post_json("/api/upload", &report(), Some(&key)).await;
     assert_eq!(up.status, StatusCode::OK);
     assert_eq!(up.json(), serde_json::json!({"ok": true, "dashboard": format!("/app/w/{view}")}));
-    assert_eq!(count(&t, &format!("SELECT count(*) FROM scans WHERE ws = {ws_id}")), 1);
+    assert_eq!(t.count(&format!("SELECT count(*) FROM scans WHERE ws = {ws_id}")), 1);
     let last_used: Option<i64> = t.db().lock().unwrap().query_row("SELECT last_used FROM keys WHERE key_hash = ?1", params![hash(&key)], |r| r.get(0)).unwrap();
     assert!(last_used.is_some_and(|u| (u - now()).abs() <= 5));
     let bearer = format!("Bearer {key}");
@@ -872,8 +842,8 @@ async fn device_key_authorizes_uploads_until_it_is_revoked() {
     let up = t.post_json("/api/upload", &report(), Some(&key)).await;
     assert_eq!(up.status, StatusCode::UNAUTHORIZED);
     assert_eq!(up.json(), serde_json::json!({"error": "unknown upload key"}));
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 0);
-    assert_eq!(count(&t, "SELECT count(*) FROM scans"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM scans"), 1);
 }
 
 #[tokio::test]
@@ -889,7 +859,7 @@ async fn denied_device_never_gets_a_key() {
     let r = decide_device(&t, &c, &uc, Some(&view), "approve", Some(BASE)).await;
     assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, "/device"), "a denied code cannot be approved later");
     assert_eq!(poll_device(&t, &code).await, serde_json::json!({"status": "denied"}));
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 0);
 }
 
 #[tokio::test]
@@ -913,7 +883,7 @@ async fn expired_device_code_cannot_be_approved() {
     assert!(page.body.contains("<h1>Enter the code from your terminal</h1>") && !page.body.contains("Connect this agent?"));
     let r = decide_device(&t, &c, "BCDF-GHJK", Some(&view), "approve", None).await;
     assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, "/device"));
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 0);
     assert_eq!(device_status(&t, "BCDF-GHJK"), "pending");
 }
 
@@ -926,7 +896,7 @@ async fn a_device_code_cannot_be_approved_twice() {
     assert_eq!(decide_device(&t, &c, &uc, Some(&view), "approve", None).await.status, StatusCode::OK);
     let r = decide_device(&t, &c, &uc, Some(&view), "approve", None).await;
     assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, "/device"));
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 1);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 1);
     assert_eq!(poll_device(&t, &code).await["status"], "approved");
 }
 
@@ -942,7 +912,7 @@ async fn device_approval_needs_a_workspace_the_user_belongs_to() {
         let r = decide_device(&t, &b_cookie, &uc, ws, "approve", Some(BASE)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "ws={ws:?}");
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 0);
     assert_eq!(poll_device(&t, &code).await, serde_json::json!({"status": "pending"}));
 }
 
@@ -957,7 +927,7 @@ async fn device_approval_posted_from_another_site_is_refused() {
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{decision} from {o}");
     }
     assert_eq!(poll_device(&t, &code).await, serde_json::json!({"status": "pending"}));
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 0);
 }
 
 #[tokio::test]
@@ -982,7 +952,7 @@ async fn device_page_offers_a_choice_of_workspaces_and_binds_the_key_to_the_one_
     decide_device(&t, &c, &uc, Some(&second_view), "approve", None).await;
     let j = poll_device(&t, &code).await;
     assert_eq!(j["workspace"], "Second lab");
-    assert_eq!(count(&t, &format!("SELECT count(*) FROM keys WHERE ws = {second}")), 1);
+    assert_eq!(t.count(&format!("SELECT count(*) FROM keys WHERE ws = {second}")), 1);
 }
 
 #[tokio::test]

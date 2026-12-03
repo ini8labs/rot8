@@ -631,3 +631,86 @@ fn hosts_are_ordered_domain_and_www_first_then_by_sources_labels_length_and_name
     assert_eq!(names_of(&hosts), want, "the order does not depend on the order names resolved in");
     assert_eq!(hosts[0].found_by, strings(&["DNS name check", "domain"]), "sources are listed in name order");
 }
+
+// ---------------------------------------------------------------- reach: what the website may probe
+
+/// What a visitor's domain could resolve to: names on this server, its private network, the cloud
+/// metadata service, and ordinary public hosts (addresses only; nothing here is looked up).
+fn hostile_resolution() -> Vec<Resolved> {
+    vec![
+        resolved("example.com", &["domain"], &["93.184.215.14"], None),
+        resolved("www.example.com", &["domain"], &["104.16.1.1", "2606:4700::6810:101"], None),
+        resolved("local.example.com", &["DNS name check"], &["127.0.0.1", "::1"], None),
+        resolved("intranet.example.com", &["certificate logs"], &["10.1.2.3"], None),
+        resolved("metadata.example.com", &["passive DNS"], &["169.254.169.254"], None),
+        resolved("office.example.com", &["website links"], &["192.168.1.10", "172.16.0.5", "100.64.1.1"], None),
+        resolved("v6.example.com", &["DNS name check"], &["fd00::5", "fe80::1", "::ffff:127.0.0.1"], None),
+        resolved("mixed.example.com", &["DNS name check"], &["10.0.0.7", "8.8.8.8", "::ffff:169.254.169.254"], None),
+    ]
+}
+
+#[test]
+fn the_website_drops_names_that_resolve_only_to_non_public_addresses() {
+    let (hosts, per, dropped) = hosts_from("example.com", hostile_resolution(), &BTreeSet::new(), Reach::PublicOnly);
+    let mut kept = names_of(&hosts);
+    kept.sort();
+    assert_eq!(kept, ["example.com", "mixed.example.com", "www.example.com"]);
+    assert_eq!(dropped, 5);
+    for h in &hosts {
+        assert!(h.ips.iter().all(|i| crate::reach::is_public(*i)), "{} keeps only public addresses: {:?}", h.name, h.ips);
+    }
+    let mixed = hosts.iter().find(|h| h.name == "mixed.example.com").unwrap();
+    assert_eq!(mixed.ips, [ip("8.8.8.8")], "a name with public and private addresses keeps only the public ones");
+    assert_eq!(per.get("passive DNS"), None, "a dropped host is not counted for its source");
+    assert_eq!(per.get("domain"), Some(&2));
+}
+
+#[test]
+fn the_cli_keeps_internal_addresses() {
+    let (hosts, _, dropped) = hosts_from("example.com", hostile_resolution(), &BTreeSet::new(), Reach::Any);
+    assert_eq!(hosts.len(), 8);
+    assert_eq!(dropped, 0);
+    let local = hosts.iter().find(|h| h.name == "local.example.com").unwrap();
+    assert_eq!(local.ips, [ip("127.0.0.1"), ip("::1")]);
+}
+
+#[test]
+fn vetting_happens_before_the_wildcard_check() {
+    // the wildcard answer is public; a guessed name on it plus a private address is still a wildcard hit
+    let wild: BTreeSet<IpAddr> = [ip("93.184.215.14")].into();
+    let input = vec![
+        resolved("guess.example.com", &["DNS name check"], &["93.184.215.14", "10.0.0.1"], None),
+        resolved("real.example.com", &["DNS name check"], &["8.8.4.4"], None),
+    ];
+    let (hosts, _, dropped) = hosts_from("example.com", input, &wild, Reach::PublicOnly);
+    assert_eq!(names_of(&hosts), ["real.example.com"]);
+    assert_eq!(dropped, 0, "the guessed name had a public address; it is dropped as a wildcard hit, not as private");
+}
+
+#[test]
+fn certificate_names_found_later_are_vetted_the_same_way() {
+    let later = vec![
+        resolved("api.example.com", &["certificate names"], &["127.0.0.1"], None),
+        resolved("cdn.example.com", &["certificate names"], &["169.254.169.254", "151.101.1.69"], Some("example.cdn.cloudflare.net.")),
+    ];
+    let hosts = more_hosts(later.clone(), Reach::PublicOnly);
+    assert_eq!(names_of(&hosts), ["cdn.example.com"]);
+    assert_eq!(hosts[0].ips, [ip("151.101.1.69")]);
+    assert_eq!(hosts[0].found_by, ["certificate names"]);
+    assert_eq!(hosts[0].provider, owned(CLOUDFLARE));
+    assert_eq!(names_of(&more_hosts(later, Reach::Any)), ["api.example.com", "cdn.example.com"]);
+}
+
+proptest! {
+    #[test]
+    fn whatever_names_resolve_to_the_website_only_keeps_public_addresses(addrs in proptest::collection::vec((any::<u32>(), any::<u128>(), any::<bool>()), 1..12)) {
+        let input: Vec<Resolved> = addrs.iter().enumerate().map(|(i, (v4, v6, six))| {
+            let a = if *six { IpAddr::V6((*v6).into()) } else { IpAddr::V4((*v4).into()) };
+            (format!("h{i}.example.com"), set(&["certificate logs"]), vec![a], None)
+        }).collect();
+        let n = input.len();
+        let (hosts, _, dropped) = hosts_from("example.com", input, &BTreeSet::new(), Reach::PublicOnly);
+        prop_assert_eq!(hosts.len() + dropped, n);
+        prop_assert!(hosts.iter().all(|h| !h.ips.is_empty() && h.ips.iter().all(|i| crate::reach::is_public(*i))));
+    }
+}

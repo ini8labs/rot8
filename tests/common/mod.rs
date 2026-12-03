@@ -225,7 +225,8 @@ pub fn seed(db: &Path, email: &str, ws_name: &str) -> Seeded {
     c.execute("INSERT INTO users (email, name, created) VALUES (?1, '', ?2)", rusqlite::params![email, now()]).unwrap();
     let uid = c.last_insert_rowid();
     let (legacy_key, agent_key, view, token) = (format!("r8k_{}", rnd()), format!("r8k_{}", rnd()), rnd(), rnd());
-    c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, '4 December 2026, 09:00 UTC')", rusqlite::params![ws_name, legacy_key, view]).unwrap();
+    // the server stores a workspace's upload key only as its SHA-256, like agent keys and sessions
+    c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, '4 December 2026, 09:00 UTC')", rusqlite::params![ws_name, sha256_hex(&legacy_key), view]).unwrap();
     let ws = c.last_insert_rowid();
     c.execute("INSERT INTO members (ws, user_id, role) VALUES (?1, ?2, 'owner')", rusqlite::params![ws, uid]).unwrap();
     c.execute("INSERT INTO keys (key_hash, ws, label, created) VALUES (?1, ?2, 'e2e agent', ?3)", rusqlite::params![sha256_hex(&agent_key), ws, now()]).unwrap();

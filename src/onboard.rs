@@ -1,7 +1,7 @@
 //! First-run and agent pages: where a signed-in user lands, the "Get started" page with every way
 //! to run the agent (CLI, Docker, Kubernetes, CI), agent keys for non-interactive runs, and the
 //! files the agent is installed from (/install.sh, /kubernetes.yaml).
-use crate::auth::{base_url, hash, now, workspaces_of, User};
+use crate::auth::{hash, now, workspaces_of, Config, User};
 use crate::dash::{page_shell, ws_for, Db};
 use crate::report::esc;
 use axum::extract::{Path, State};
@@ -10,6 +10,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Form, Json};
 use rusqlite::params;
 use serde::Deserialize;
+use std::sync::Arc;
 
 pub const INSTALL_SH: &str = include_str!("../scripts/install.sh");
 pub const K8S_YAML: &str = include_str!("../deploy/kubernetes/rot8.yaml");
@@ -21,9 +22,9 @@ pub async fn home(State(db): State<Db>, user: User) -> Response {
     if wss.is_empty() {
         let name = if !user.name.is_empty() { format!("{}'s workspace", user.name.split_whitespace().next().unwrap_or(&user.name)) }
                    else { user.email.split('@').nth(1).unwrap_or("My workspace").to_string() };
-        let (key, view) = (format!("r8k_{}", hex::encode(rand::random::<[u8; 16]>())), hex::encode(rand::random::<[u8; 16]>()));
+        let ((_, stored), view) = (crate::dash::new_upload_key(), hex::encode(rand::random::<[u8; 16]>()));
         let c = db.lock().unwrap();
-        c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", params![name, key, view, crate::now_string()]).ok();
+        c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", params![name, stored, view, crate::now_string()]).ok();
         let id = c.last_insert_rowid();
         c.execute("INSERT INTO members (ws, user_id, role) VALUES (?1, ?2, 'owner')", params![id, user.id]).ok();
         drop(c);
@@ -66,9 +67,9 @@ fn cmd(c: &str) -> String {
 }
 
 /// /app/w/{view}/start: every way to run the agent, and a live wait for the first scan.
-pub async fn start(State(db): State<Db>, user: User, Path(view): Path<String>) -> Response {
+pub async fn start(State(db): State<Db>, State(cfg): State<Arc<Config>>, user: User, Path(view): Path<String>) -> Response {
     let Some(ws) = ws_for(&db, &view, &user) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
-    let b = base_url();
+    let b = &cfg.base_url;
     let ic = |n: &str| crate::ui::icon(n, 16, "currentColor");
     let dl = |file: &str, logo: &str, label: &str, sub: &str| format!(r#"<a class="dl" href="{RELEASES}/{file}">{}<span>{label}<small>{sub}</small></span></a>"#, crate::ui::brand(logo, 22, ""));
     let body = format!(r#"<style>{START_CSS}</style>
@@ -133,8 +134,8 @@ pub struct NewKey {
     label: String,
 }
 
-pub async fn key_new(State(db): State<Db>, user: User, headers: HeaderMap, Path(view): Path<String>, Form(f): Form<NewKey>) -> Response {
-    if !crate::auth::same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
+pub async fn key_new(State(db): State<Db>, State(cfg): State<Arc<Config>>, user: User, headers: HeaderMap, Path(view): Path<String>, Form(f): Form<NewKey>) -> Response {
+    if !crate::auth::same_origin(&cfg, &headers) { return StatusCode::FORBIDDEN.into_response(); }
     let Some(ws) = ws_for(&db, &view, &user) else { return StatusCode::NOT_FOUND.into_response() };
     let label: String = f.label.trim().chars().filter(|c| !c.is_control()).take(60).collect();
     let key = format!("r8k_{}", hex::encode(rand::random::<[u8; 16]>()));
@@ -152,8 +153,8 @@ pub struct Revoke {
     id: String,
 }
 
-pub async fn key_revoke(State(db): State<Db>, user: User, headers: HeaderMap, Path(view): Path<String>, Form(f): Form<Revoke>) -> Response {
-    if !crate::auth::same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
+pub async fn key_revoke(State(db): State<Db>, State(cfg): State<Arc<Config>>, user: User, headers: HeaderMap, Path(view): Path<String>, Form(f): Form<Revoke>) -> Response {
+    if !crate::auth::same_origin(&cfg, &headers) { return StatusCode::FORBIDDEN.into_response(); }
     let Some(ws) = ws_for(&db, &view, &user) else { return StatusCode::NOT_FOUND.into_response() };
     db.lock().unwrap().execute("DELETE FROM keys WHERE ws = ?1 AND substr(key_hash, 1, 12) = ?2", params![ws.id, f.id]).ok();
     Redirect::to(&format!("/app/w/{view}/agents")).into_response()
@@ -180,12 +181,12 @@ fn agents_page(db: &Db, ws: &crate::dash::Ws, fresh: Option<(String, String)>) -
 {empty}</section>"#, v = ws.view, empty = if rows.is_empty() { r#"<p class="note" style="padding:0 24px 20px">No agents yet.</p>"# } else { "" }))
 }
 
-pub async fn install_sh() -> Response {
-    ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], INSTALL_SH.replace("__ROT8_URL__", &base_url())).into_response()
+pub async fn install_sh(State(cfg): State<Arc<Config>>) -> Response {
+    ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], INSTALL_SH.replace("__ROT8_URL__", &cfg.base_url)).into_response()
 }
 
-pub async fn k8s_yaml() -> Response {
-    ([(header::CONTENT_TYPE, "application/yaml; charset=utf-8")], K8S_YAML.replace("__ROT8_URL__", &base_url())).into_response()
+pub async fn k8s_yaml(State(cfg): State<Arc<Config>>) -> Response {
+    ([(header::CONTENT_TYPE, "application/yaml; charset=utf-8")], K8S_YAML.replace("__ROT8_URL__", &cfg.base_url)).into_response()
 }
 
 #[cfg(test)]

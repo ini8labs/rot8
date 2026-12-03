@@ -6,6 +6,9 @@
 //!
 //! Every name must resolve before it is checked. The hosting provider is read from CNAMEs and
 //! Cloudflare's published IP ranges, so platform-run hosts can be routed to "ask the vendor".
+//! With `Reach::PublicOnly` (the website) only public addresses are kept, and the site's own pages
+//! are fetched only from public addresses (see `crate::reach`).
+use crate::reach::Reach;
 use hickory_resolver::TokioResolver;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +86,8 @@ pub struct Discovery {
     pub per_source: BTreeMap<String, usize>,
     pub candidates: usize,
     pub wildcard: bool,
+    /// names that resolved only to addresses the reach does not allow (not checked)
+    pub not_public: usize,
 }
 
 pub fn valid_domain(d: &str) -> bool {
@@ -104,8 +109,11 @@ fn under(n: &str, domain: &str) -> bool {
     (n == domain || n.ends_with(&format!(".{domain}"))) && valid_domain(n)
 }
 
+const USER_AGENT: &str = "Mozilla/5.0 (compatible; rot8/0.1; post-quantum readiness check)";
+
+/// The client for the public sources (certificate logs, passive DNS): fixed public services.
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("Mozilla/5.0 (compatible; rot8/0.1; post-quantum readiness check)")
+    reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::limited(5)).build().unwrap()
 }
 
@@ -164,9 +172,10 @@ fn script_urls(page: &reqwest::Url, body: &str, domain: &str) -> Vec<reqwest::Ur
 }
 
 /// Hostnames the site itself points to: homepage HTML, up to six of its scripts, and its CSP header.
-async fn site_links(domain: &str) -> Vec<String> {
+/// Fetched with a client that keeps to `reach`, so the website never fetches from its own network.
+async fn site_links(domain: &str, reach: Reach) -> Vec<String> {
     let host_re = host_regex(domain);
-    let c = client();
+    let c = crate::reach::client(reach, Duration::from_secs(20), USER_AGENT);
     let mut out = vec![];
     for base in [format!("https://{domain}/"), format!("https://www.{domain}/")] {
         let Ok(r) = c.get(&base).timeout(Duration::from_secs(12)).send().await else { continue };
@@ -243,6 +252,25 @@ fn candidates(domain: &str, extra: &[String], sources: &[(&str, &[String])]) -> 
 /// A candidate that resolved: its name, the sources that named it, its addresses and its CNAME.
 type Resolved = (String, BTreeSet<String>, Vec<IpAddr>, Option<String>);
 
+/// Keeps only the addresses `reach` allows; a name left with none is dropped. Returns what is kept
+/// and how many names were dropped. Every address a check connects to has passed through here.
+fn vet(resolved: Vec<Resolved>, reach: Reach) -> (Vec<Resolved>, usize) {
+    let before = resolved.len();
+    let kept: Vec<Resolved> = resolved.into_iter().filter_map(|(name, srcs, ips, cname)| {
+        let ips = reach.vet(&ips);
+        (!ips.is_empty()).then_some((name, srcs, ips, cname))
+    }).collect();
+    let dropped = before - kept.len();
+    (kept, dropped)
+}
+
+/// The hosts to check from what the candidates resolved to: `vet`, then `assemble`.
+fn hosts_from(domain: &str, resolved: Vec<Resolved>, wild: &BTreeSet<IpAddr>, reach: Reach) -> (Vec<HostInfo>, BTreeMap<String, usize>, usize) {
+    let (resolved, dropped) = vet(resolved, reach);
+    let (hosts, per_source) = assemble(domain, resolved, wild);
+    (hosts, per_source, dropped)
+}
+
 /// Turns resolved candidates into hosts and counts hosts per source. With wildcard DNS (`wild` holds
 /// the addresses random names resolve to), a name only guessed from the common list whose addresses
 /// are all wildcard addresses is not a real host and is dropped. Order: the domain and www first,
@@ -269,11 +297,11 @@ fn mx_host(exchange: &str) -> Option<HostInfo> {
     Some(HostInfo { name: ex, ips: vec![], cname: None, provider: prov, found_by: vec!["MX record".into()] })
 }
 
-pub async fn discover(domain: &str, extra: &[String], use_osint: bool) -> Discovery {
+pub async fn discover(domain: &str, extra: &[String], use_osint: bool, reach: Reach) -> Discovery {
     let res = TokioResolver::builder_tokio().and_then(|b| b.build()).expect("DNS resolver");
     let (ct1, ct2, pdns, links) = if use_osint {
-        tokio::join!(crtsh(domain), certspotter(domain), otx(domain), site_links(domain))
-    } else { (vec![], vec![], vec![], site_links(domain).await) };
+        tokio::join!(crtsh(domain), certspotter(domain), otx(domain), site_links(domain, reach))
+    } else { (vec![], vec![], vec![], site_links(domain, reach).await) };
     let found = candidates(domain, extra, &[("certificate logs", ct1.as_slice()), ("certificate logs", ct2.as_slice()),
         ("passive DNS", pdns.as_slice()), ("website links", links.as_slice())]);
 
@@ -297,7 +325,7 @@ pub async fn discover(domain: &str, extra: &[String], use_osint: bool) -> Discov
     for t in tasks {
         if let Ok(Some(r)) = t.await { resolved.push(r); }
     }
-    let (hosts, per_source) = assemble(domain, resolved, &wild);
+    let (hosts, per_source, not_public) = hosts_from(domain, resolved, &wild, reach);
 
     let mut mx = vec![];
     if let Ok(Ok(look)) = tokio::time::timeout(Duration::from_secs(5), res.mx_lookup(format!("{domain}.").as_str())).await {
@@ -306,20 +334,26 @@ pub async fn discover(domain: &str, extra: &[String], use_osint: bool) -> Discov
                 && let Some(h) = mx_host(&m.exchange.to_string()) { mx.push(h); }
         }
     }
-    Discovery { hosts, mx, per_source, candidates, wildcard: !wild.is_empty() }
+    Discovery { hosts, mx, per_source, candidates, wildcard: !wild.is_empty(), not_public }
 }
 
-/// Resolves extra names found later (for example inside certificates).
-pub async fn resolve_more(domain: &str, names: &[String]) -> Vec<HostInfo> {
+/// Resolves extra names found later (for example inside certificates), keeping only addresses
+/// `reach` allows.
+pub async fn resolve_more(domain: &str, names: &[String], reach: Reach) -> Vec<HostInfo> {
     let Ok(res) = TokioResolver::builder_tokio().and_then(|b| b.build()) else { return vec![] };
-    let mut out = vec![];
+    let mut resolved = vec![];
     for n in names {
         if !under(n, domain) { continue; }
         if let Some((ips, cname)) = resolve(&res, n).await {
-            out.push(HostInfo::new(n.clone(), ips, cname, vec!["certificate names".into()]));
+            resolved.push((n.clone(), BTreeSet::from(["certificate names".to_string()]), ips, cname));
         }
     }
-    out
+    more_hosts(resolved, reach)
+}
+
+/// Hosts from names resolved after the first round, vetted like the first round.
+fn more_hosts(resolved: Vec<Resolved>, reach: Reach) -> Vec<HostInfo> {
+    vet(resolved, reach).0.into_iter().map(|(name, srcs, ips, cname)| HostInfo::new(name, ips, cname, srcs.into_iter().collect())).collect()
 }
 
 #[cfg(test)]

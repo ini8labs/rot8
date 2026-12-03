@@ -2,7 +2,7 @@
 //! in an HttpOnly cookie, workspace membership, and the device flow that connects an agent
 //! (`rot8 login`) without copying keys.
 //!
-//! Configuration (environment of `rot8 serve`):
+//! Configuration (environment of `rot8 serve`, read once into a `Config` by `server::run`):
 //!   ROT8_BASE_URL               public address, e.g. https://rot8.io (links in emails, OAuth redirect)
 //!   ROT8_GOOGLE_CLIENT_ID/SECRET Google OAuth client (the Google button shows only when set)
 //!   ROT8_RESEND_KEY, ROT8_MAIL_FROM  sends sign-in emails through Resend; without them, on a local
@@ -17,6 +17,7 @@ use axum::{Form, Json};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SESSION_DAYS: i64 = 30;
@@ -24,9 +25,71 @@ const SESSION_DAYS: i64 = 30;
 pub fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 fn token() -> String { hex::encode(rand::random::<[u8; 32]>()) }
 pub fn hash(t: &str) -> String { hex::encode(Sha256::digest(t.as_bytes())) }
-pub fn base_url() -> String { std::env::var("ROT8_BASE_URL").unwrap_or_else(|_| "http://localhost:8088".into()).trim_end_matches('/').to_string() }
-fn secure() -> bool { base_url().starts_with("https://") }
-fn is_local() -> bool { local_url(&base_url()) }
+
+/// Whether a stored secret is already a `hash` (64 lowercase hex digits), not the secret itself.
+pub fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+pub const RESEND_URL: &str = "https://api.resend.com/emails";
+
+/// The sign-in email service (Resend): API key and sender address.
+#[derive(Clone, Debug)]
+pub struct Mail {
+    pub key: String,
+    pub from: String,
+}
+
+/// Everything the web app reads from its environment, read once when `rot8 serve` starts
+/// (`Config::from_env`), so handlers and tests never look at environment variables.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Public address without a trailing slash: links in emails, the OAuth redirect, the install files.
+    pub base_url: String,
+    /// Google OAuth client (id, secret); the Google button shows only when set.
+    pub google: Option<(String, String)>,
+    pub google_token_url: String,
+    pub google_userinfo_url: String,
+    /// Sends sign-in emails; without it, a local address shows the link on the page.
+    pub mail: Option<Mail>,
+    pub resend_url: String,
+    /// The client for Google and the email service.
+    pub http: reqwest::Client,
+}
+
+impl Config {
+    /// The configuration from the environment of `rot8 serve`.
+    pub fn from_env() -> Config {
+        Config::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// The configuration from named settings (`var` gives a variable's value, if set). Empty values
+    /// count as unset; the base URL defaults to http://localhost:8088.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Config {
+        let get = |k: &str| var(k).filter(|v| !v.is_empty());
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap_or_default();
+        Config {
+            base_url: get("ROT8_BASE_URL").unwrap_or_else(|| "http://localhost:8088".into()).trim_end_matches('/').to_string(),
+            google: get("ROT8_GOOGLE_CLIENT_ID").zip(get("ROT8_GOOGLE_CLIENT_SECRET")),
+            google_token_url: GOOGLE_TOKEN_URL.into(),
+            google_userinfo_url: GOOGLE_USERINFO_URL.into(),
+            mail: get("ROT8_RESEND_KEY").zip(get("ROT8_MAIL_FROM")).map(|(key, from)| Mail { key, from }),
+            resend_url: RESEND_URL.into(),
+            http,
+        }
+    }
+
+    /// Cookies get the Secure flag when the public address is https.
+    fn secure(&self) -> bool { self.base_url.starts_with("https://") }
+    /// A local address (development): the sign-in link may be shown on the page.
+    fn is_local(&self) -> bool { local_url(&self.base_url) }
+}
+
+impl FromRef<crate::live::DashState> for std::sync::Arc<Config> {
+    fn from_ref(s: &crate::live::DashState) -> Self { s.config.clone() }
+}
 
 /// An http(s) address on this machine: the host is exactly localhost or 127.0.0.1 (any port).
 /// A prefix test would also match http://localhost.example.com.
@@ -35,9 +98,6 @@ fn local_url(u: &str) -> bool {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = match authority.rsplit_once(':') { Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h, _ => authority };
     host == "localhost" || host == "127.0.0.1"
-}
-fn google() -> Option<(String, String)> {
-    Some((std::env::var("ROT8_GOOGLE_CLIENT_ID").ok().filter(|s| !s.is_empty())?, std::env::var("ROT8_GOOGLE_CLIENT_SECRET").ok().filter(|s| !s.is_empty())?))
 }
 
 pub fn migrate(db: &Db) -> anyhow::Result<()> {
@@ -100,10 +160,10 @@ fn safe_next(n: &str) -> String {
 
 /// POSTs must come from our own pages (the session cookie is also SameSite=Lax). No Origin header
 /// (not a browser form) passes; an Origin that cannot be read does not.
-pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
+pub(crate) fn same_origin(cfg: &Config, headers: &HeaderMap) -> bool {
     match headers.get(header::ORIGIN) {
         None => true,
-        Some(o) => o.to_str().is_ok_and(|o| origin_ok(o, &base_url())),
+        Some(o) => o.to_str().is_ok_and(|o| origin_ok(o, &cfg.base_url)),
     }
 }
 
@@ -112,10 +172,10 @@ fn origin_ok(origin: &str, base: &str) -> bool {
     origin == base || (local_url(base) && origin.starts_with("http://") && local_url(origin))
 }
 
-pub(crate) fn session_cookie(user_id: i64, db: &Db) -> String {
+pub(crate) fn session_cookie(user_id: i64, db: &Db, cfg: &Config) -> String {
     let t = token();
     db.lock().unwrap().execute("INSERT INTO sessions (token_hash, user_id, expires) VALUES (?1, ?2, ?3)", params![hash(&t), user_id, now() + SESSION_DAYS * 86400]).ok();
-    session_cookie_header(&t, secure())
+    session_cookie_header(&t, cfg.secure())
 }
 
 fn session_cookie_header(t: &str, secure: bool) -> String {
@@ -140,8 +200,8 @@ pub(crate) fn upsert_user(db: &Db, email: &str, name: &str, google_sub: Option<&
     id
 }
 
-fn signed_in(db: &Db, user_id: i64, next: &str) -> Response {
-    ([(header::SET_COOKIE, session_cookie(user_id, db))], Redirect::to(&safe_next(next))).into_response()
+fn signed_in(db: &Db, cfg: &Config, user_id: i64, next: &str) -> Response {
+    ([(header::SET_COOKIE, session_cookie(user_id, db, cfg))], Redirect::to(&safe_next(next))).into_response()
 }
 
 // ------------------------------------------------------------------ pages
@@ -170,10 +230,10 @@ pub struct Next {
     error: Option<String>,
 }
 
-pub async fn signin(State(db): State<Db>, headers: HeaderMap, Query(q): Query<Next>) -> Response {
+pub async fn signin(State(db): State<Db>, State(cfg): State<Arc<Config>>, headers: HeaderMap, Query(q): Query<Next>) -> Response {
     let next = safe_next(q.next.as_deref().unwrap_or("/app"));
     if user_from(&db, &headers).is_some() { return Redirect::to(&next).into_response(); }
-    let g = if google().is_some() {
+    let g = if cfg.google.is_some() {
         format!(r#"<a class="gbtn" href="/auth/google?next={}">{}Continue with Google</a><div class="or">or</div>"#, urlenc(&next), crate::ui::brand("google", 18, ""))
     } else { r#"<div style="height:22px"></div>"#.into() };
     let err = q.error.map(|e| format!(r#"<div class="devlink" style="background:#fef3f2;color:#b42318">{}</div>"#, esc(&e))).unwrap_or_default();
@@ -189,8 +249,8 @@ pub struct EmailForm {
     next: Option<String>,
 }
 
-pub async fn email_start(State(db): State<Db>, headers: HeaderMap, Form(f): Form<EmailForm>) -> Response {
-    if !same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
+pub async fn email_start(State(db): State<Db>, State(cfg): State<Arc<Config>>, headers: HeaderMap, Form(f): Form<EmailForm>) -> Response {
+    if !same_origin(&cfg, &headers) { return StatusCode::FORBIDDEN.into_response(); }
     let email = f.email.trim().to_lowercase();
     if !(email.contains('@') && email.len() <= 254 && email.split('@').nth(1).map(|d| d.contains('.')).unwrap_or(false)) {
         return Redirect::to("/signin?error=That%20doesn%27t%20look%20like%20an%20email%20address").into_response();
@@ -204,9 +264,9 @@ pub async fn email_start(State(db): State<Db>, headers: HeaderMap, Form(f): Form
     let t = token();
     let next = safe_next(f.next.as_deref().unwrap_or("/app"));
     db.lock().unwrap().execute("INSERT INTO magic (token_hash, email, next, expires) VALUES (?1, ?2, ?3, ?4)", params![hash(&t), email, next, now() + 900]).ok();
-    let link = format!("{}/auth/email/verify?token={t}", base_url());
-    let sent = send_mail(&email, &link).await;
-    let dev = mail_notice(&sent, is_local(), &email, &link);
+    let link = format!("{}/auth/email/verify?token={t}", cfg.base_url);
+    let sent = send_mail(&cfg, &email, &link).await;
+    let dev = mail_notice(&sent, cfg.is_local(), &email, &link);
     auth_page("Check your email", &format!(r#"<h1>Check your email</h1><p>We sent a sign-in link to <b style="color:var(--ink)">{e}</b>. It works once and expires in 15 minutes.</p>{dev}
 <p class="fine"><a href="/signin">Use a different address</a></p>"#, e = esc(&email))).into_response()
 }
@@ -223,13 +283,13 @@ fn mail_notice(sent: &anyhow::Result<bool>, local: bool, email: &str, link: &str
 }
 
 /// Sends the sign-in email through Resend. Ok(false) when no email service is configured.
-async fn send_mail(to: &str, link: &str) -> anyhow::Result<bool> {
-    let (Ok(key), Ok(from)) = (std::env::var("ROT8_RESEND_KEY"), std::env::var("ROT8_MAIL_FROM")) else { return Ok(false) };
+async fn send_mail(cfg: &Config, to: &str, link: &str) -> anyhow::Result<bool> {
+    let Some(Mail { key, from }) = &cfg.mail else { return Ok(false) };
     let html = format!(r#"<div style="font-family:Inter,Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#1d2440">
 <h2 style="color:#0a1033;margin:0 0 12px">Sign in to Rot8</h2><p style="font-size:15px;line-height:1.55">Click the button to sign in. The link works once and expires in 15 minutes.</p>
 <p><a href="{l}" style="display:inline-block;background:#2563eb;color:#fff;padding:12px 20px;border-radius:10px;text-decoration:none;font-weight:600">Sign in to Rot8</a></p>
 <p style="font-size:12.5px;color:#606781">If you did not ask for this, you can ignore this email. Rot8 is an open-source project by INI8 Labs.</p></div>"#, l = esc(link));
-    let res = reqwest::Client::new().post("https://api.resend.com/emails").bearer_auth(key)
+    let res = cfg.http.post(&cfg.resend_url).bearer_auth(key)
         .json(&serde_json::json!({"from": from, "to": [to], "subject": "Your Rot8 sign-in link", "html": html, "text": format!("Sign in to Rot8: {link}\n\nThe link works once and expires in 15 minutes.")}))
         .send().await?;
     anyhow::ensure!(res.status().is_success(), "email service answered {}", res.status());
@@ -241,7 +301,7 @@ pub struct TokenQ {
     token: String,
 }
 
-pub async fn email_verify(State(db): State<Db>, Query(q): Query<TokenQ>) -> Response {
+pub async fn email_verify(State(db): State<Db>, State(cfg): State<Arc<Config>>, Query(q): Query<TokenQ>) -> Response {
     // look up and spend the link under one lock, so two clicks at once cannot both sign in
     let row: Option<(String, String)> = {
         let c = db.lock().unwrap();
@@ -252,15 +312,15 @@ pub async fn email_verify(State(db): State<Db>, Query(q): Query<TokenQ>) -> Resp
     };
     let Some((email, next)) = row else { return Redirect::to("/signin?error=That%20link%20has%20expired%20or%20was%20already%20used.%20Ask%20for%20a%20new%20one.").into_response() };
     let id = upsert_user(&db, &email, "", None);
-    signed_in(&db, id, &next)
+    signed_in(&db, &cfg, id, &next)
 }
 
 // ------------------------------------------------------------------ Google
-pub async fn google_start(Query(q): Query<Next>) -> Response {
-    let Some((client_id, _)) = google() else { return Redirect::to("/signin?error=Google%20sign-in%20is%20not%20set%20up%20on%20this%20server.").into_response() };
+pub async fn google_start(State(cfg): State<Arc<Config>>, Query(q): Query<Next>) -> Response {
+    let Some((client_id, _)) = &cfg.google else { return Redirect::to("/signin?error=Google%20sign-in%20is%20not%20set%20up%20on%20this%20server.").into_response() };
     let state = token();
     let next = safe_next(q.next.as_deref().unwrap_or("/app"));
-    ([(header::SET_COOKIE, oauth_cookie(&state, &next, secure()))], Redirect::to(&google_auth_url(&client_id, &base_url(), &state))).into_response()
+    ([(header::SET_COOKIE, oauth_cookie(&state, &next, cfg.secure()))], Redirect::to(&google_auth_url(client_id, &cfg.base_url, &state))).into_response()
 }
 
 /// Google's consent page for this client, returning to `base`/auth/google/callback with `state`.
@@ -291,28 +351,28 @@ pub struct Callback {
     state: Option<String>,
 }
 
-pub async fn google_callback(State(db): State<Db>, headers: HeaderMap, Query(q): Query<Callback>) -> Response {
+pub async fn google_callback(State(db): State<Db>, State(cfg): State<Arc<Config>>, headers: HeaderMap, Query(q): Query<Callback>) -> Response {
     let fail = |m: &str| Redirect::to(&format!("/signin?error={}", urlenc(m))).into_response();
-    let Some((client_id, secret)) = google() else { return fail("Google sign-in is not set up on this server.") };
+    let Some((client_id, secret)) = &cfg.google else { return fail("Google sign-in is not set up on this server.") };
     let (code, next) = match check_callback(&cookie(&headers, "rot8_oauth").unwrap_or_default(), q.state.as_deref(), q.code.as_deref()) {
         Ok(x) => x,
         Err(m) => return fail(m),
     };
-    let c = reqwest::Client::new();
-    let form = [("code", code.as_str()), ("client_id", &client_id), ("client_secret", &secret),
-        ("redirect_uri", &format!("{}/auth/google/callback", base_url())), ("grant_type", "authorization_code")]
+    let c = &cfg.http;
+    let form = [("code", code.as_str()), ("client_id", client_id), ("client_secret", secret),
+        ("redirect_uri", &format!("{}/auth/google/callback", cfg.base_url)), ("grant_type", "authorization_code")]
         .iter().map(|(k, v)| format!("{k}={}", form_enc(v))).collect::<Vec<_>>().join("&");
-    let tok: serde_json::Value = match c.post("https://oauth2.googleapis.com/token").header("content-type", "application/x-www-form-urlencoded").body(form).send().await {
+    let tok: serde_json::Value = match c.post(&cfg.google_token_url).header("content-type", "application/x-www-form-urlencoded").body(form).send().await {
         Ok(r) => r.json().await.unwrap_or_default(), Err(_) => return fail("Could not reach Google."),
     };
     let Some(access) = tok.get("access_token").and_then(|a| a.as_str()) else { return fail("Google did not sign you in.") };
-    let info: serde_json::Value = match c.get("https://openidconnect.googleapis.com/v1/userinfo").bearer_auth(access).send().await {
+    let info: serde_json::Value = match c.get(&cfg.google_userinfo_url).bearer_auth(access).send().await {
         Ok(r) => r.json().await.unwrap_or_default(), Err(_) => return fail("Could not reach Google."),
     };
     let email = info.get("email").and_then(|e| e.as_str()).unwrap_or("");
     if email.is_empty() || info.get("email_verified").and_then(|v| v.as_bool()) != Some(true) { return fail("Your Google account has no verified email.") };
     let id = upsert_user(&db, email, info.get("name").and_then(|n| n.as_str()).unwrap_or(""), info.get("sub").and_then(|s| s.as_str()));
-    signed_in(&db, id, &next)
+    signed_in(&db, &cfg, id, &next)
 }
 
 /// Decodes %XX escapes (exactly two hex digits); anything else, such as "%zz" or "%+1", stays as it is.
@@ -330,8 +390,8 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-pub async fn signout(State(db): State<Db>, headers: HeaderMap) -> Response {
-    if !same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
+pub async fn signout(State(db): State<Db>, State(cfg): State<Arc<Config>>, headers: HeaderMap) -> Response {
+    if !same_origin(&cfg, &headers) { return StatusCode::FORBIDDEN.into_response(); }
     if let Some(t) = cookie(&headers, "rot8_session") { db.lock().unwrap().execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash(&t)]).ok(); }
     ([(header::SET_COOKIE, "rot8_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_string())], Redirect::to("/")).into_response()
 }
@@ -350,11 +410,11 @@ pub struct DeviceStart {
 }
 
 /// POST /api/device/start: the agent asks to be connected and shows the user a short code.
-pub async fn device_start(State(db): State<Db>, Json(d): Json<DeviceStart>) -> Response {
+pub async fn device_start(State(db): State<Db>, State(cfg): State<Arc<Config>>, Json(d): Json<DeviceStart>) -> Response {
     let (code, uc) = (token(), user_code());
     let name: String = d.name.unwrap_or_default().chars().filter(|c| !c.is_control()).take(80).collect();
     db.lock().unwrap().execute("INSERT INTO devices (code_hash, user_code, name, expires) VALUES (?1, ?2, ?3, ?4)", params![hash(&code), uc, name, now() + 900]).ok();
-    Json(serde_json::json!({"device_code": code, "user_code": uc, "verify_url": format!("{}/device?code={uc}", base_url()), "interval": 2, "expires_in": 900})).into_response()
+    Json(serde_json::json!({"device_code": code, "user_code": uc, "verify_url": format!("{}/device?code={uc}", cfg.base_url), "interval": 2, "expires_in": 900})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -412,8 +472,8 @@ pub struct DeviceDecision {
     decision: String,
 }
 
-pub async fn device_decide(State(db): State<Db>, user: User, headers: HeaderMap, Form(d): Form<DeviceDecision>) -> Response {
-    if !same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
+pub async fn device_decide(State(db): State<Db>, State(cfg): State<Arc<Config>>, user: User, headers: HeaderMap, Form(d): Form<DeviceDecision>) -> Response {
+    if !same_origin(&cfg, &headers) { return StatusCode::FORBIDDEN.into_response(); }
     let code = d.code.to_uppercase();
     if d.decision != "approve" {
         db.lock().unwrap().execute("UPDATE devices SET status = 'denied' WHERE user_code = ?1 AND status = 'pending'", params![code]).ok();

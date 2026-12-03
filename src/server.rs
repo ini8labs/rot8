@@ -1,5 +1,6 @@
 //! `rot8 serve`: the Rot8 website, locally. Landing page, a domain check, the result page, a JSON API.
 //! Binds to 127.0.0.1 only. At most two checks run at once; results are cached for 10 minutes.
+//! Checks only connect to public addresses (`REACH`).
 use crate::{build_report, discover, outside, report};
 use axum::extract::{Query, State};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -66,11 +67,21 @@ fn fresh(at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(at) < CACHE_TTL
 }
 
+/// Where the website's checks may connect: public addresses only. A visitor types any domain, and
+/// its names may resolve into the network this server runs in (127.0.0.1, 10.0.0.0/8, cloud
+/// metadata at 169.254.169.254); those are never probed or fetched.
+const REACH: crate::reach::Reach = crate::reach::Reach::PublicOnly;
+
 async fn run_check(app: &App, d: &str) -> anyhow::Result<Arc<crate::model::Report>> {
+    run_check_at(app, d, Instant::now()).await
+}
+
+/// `run_check` with the cache read as of `now`.
+async fn run_check_at(app: &App, d: &str, now: Instant) -> anyhow::Result<Arc<crate::model::Report>> {
     if let Some((t, r)) = app.cache.lock().unwrap().get(d)
-        && fresh(*t, Instant::now()) { return Ok(r.clone()); }
+        && fresh(*t, now) { return Ok(r.clone()); }
     let _permit = app.sem.acquire().await?;
-    let (eps, f, run, notes) = outside(d, &[], &[], true, 60).await;
+    let (eps, f, run, notes) = outside(d, &[], &[], true, 60, REACH).await;
     let r = Arc::new(build_report(d, "check", eps, f, vec![run], notes, None));
     app.cache.lock().unwrap().insert(d.to_string(), (Instant::now(), r.clone()));
     Ok(r)
@@ -94,9 +105,9 @@ async fn api(State(app): State<App>, Query(q): Query<Q>) -> Response {
     }
 }
 
-/// The dashboard's state for a database file (created and migrated if needed).
-pub fn state(data: &str) -> anyhow::Result<crate::live::DashState> {
-    Ok(crate::live::DashState { db: crate::dash::open(data)?, live: Arc::new(Mutex::new(HashMap::new())) })
+/// The dashboard's state for a database file (created and migrated if needed) and a configuration.
+pub fn state(data: &str, config: crate::auth::Config) -> anyhow::Result<crate::live::DashState> {
+    Ok(crate::live::DashState { db: crate::dash::open(data)?, live: Arc::new(Mutex::new(HashMap::new())), config: Arc::new(config) })
 }
 
 /// The whole web app (website, domain check, dashboard, accounts, agent API) for a given state.
@@ -157,7 +168,8 @@ fn router_with(state: crate::live::DashState, app: App) -> Router {
 }
 
 pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
-    let router = router(state(data)?);
+    // the only place the web app reads its environment
+    let router = router(state(data, crate::auth::Config::from_env())?);
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     println!("\n  Rot8 website and dashboard on http://{}:{port}  (dashboard: /app, data: {data})  Ctrl+C to stop\n", if bind == "127.0.0.1" { "localhost" } else { bind });
     axum::serve(listener, router).await?;

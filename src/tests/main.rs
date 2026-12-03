@@ -836,3 +836,33 @@ async fn connected_machine_uploads_without_asking() {
 async fn not_connected_and_no_upload_url_sends_nothing() {
     within(deliver_with(&demo_report(), None, Some("r8k_abc".into()), true, false, None, || None)).await.unwrap();
 }
+
+// ------------------------------------------------------------------ which addresses a probe dials
+
+fn host_at(ips: &[&str]) -> discover::HostInfo {
+    discover::HostInfo { name: "www.example.com".into(), ips: ips.iter().map(|i| i.parse().unwrap()).collect(), ..Default::default() }
+}
+
+#[test]
+fn the_cli_dials_hosts_by_name_wherever_they_resolve() {
+    for ips in [&["10.0.0.1"][..], &["127.0.0.1", "::1"], &["8.8.8.8"], &[]] {
+        assert_eq!(dial(&host_at(ips), reach::Reach::Any), Some(None), "{ips:?}");
+    }
+}
+
+#[test]
+fn the_website_dials_only_vetted_public_addresses_ipv4_first() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    assert_eq!(dial(&host_at(&["2606:4700:4700::1111", "10.0.0.1", "8.8.8.8", "169.254.169.254", "1.1.1.1"]), reach::Reach::PublicOnly),
+               Some(Some(vec![ip("8.8.8.8"), ip("1.1.1.1"), ip("2606:4700:4700::1111")])));
+    for ips in [&["127.0.0.1"][..], &["10.0.0.1", "fd00::1", "::ffff:192.168.0.1"], &["169.254.169.254"], &[]] {
+        assert_eq!(dial(&host_at(ips), reach::Reach::PublicOnly), None, "{ips:?} must not be probed");
+    }
+}
+
+#[tokio::test]
+async fn the_website_probes_nothing_for_hosts_without_a_public_address() {
+    let hosts = [host_at(&["127.0.0.1"]), host_at(&["10.1.2.3", "::1"]), host_at(&[])];
+    let eps = tokio::time::timeout(Duration::from_secs(5), probe_all(&hosts, reach::Reach::PublicOnly)).await.expect("nothing to wait for");
+    assert!(eps.is_empty(), "{eps:?}");
+}

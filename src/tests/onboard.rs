@@ -3,41 +3,16 @@
 //! Tests never set ROT8_BASE_URL, so the app runs on its local default, http://localhost:8088.
 #![allow(unused_imports)]
 use super::*;
-use crate::testkit::{Resp, TestApp};
+use crate::testkit::{form_enc, Resp, TestApp};
 use axum::http::{Method, StatusCode};
 
 const BASE: &str = "http://localhost:8088";
 
 // ------------------------------------------------------------------ helpers
 
-fn count(t: &TestApp, sql: &str) -> i64 {
-    t.db().lock().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
-}
-
-fn form_enc(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
 fn report() -> serde_json::Value {
     serde_json::json!({"target": "example.com", "when": "1 December 2026, 10:00 UTC", "mode": "quick", "endpoints": [], "locks": [],
         "findings": 0, "score": 100, "counts": {"now": 0, "next": 0, "later": 0, "vendor": 0, "safe": 0}, "engines": [], "notes": []})
-}
-
-/// True when `needle` appears in any text value of any table.
-fn db_contains(t: &TestApp, needle: &str) -> bool {
-    let c = t.db().lock().unwrap();
-    let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap()
-        .query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
-    tables.iter().any(|tb| {
-        let mut st = c.prepare(&format!("SELECT * FROM \"{tb}\"")).unwrap();
-        let n = st.column_count();
-        let mut rows = st.query([]).unwrap();
-        let mut found = false;
-        while let Some(r) = rows.next().unwrap() {
-            found |= (0..n).any(|i| matches!(r.get::<_, rusqlite::types::Value>(i), Ok(rusqlite::types::Value::Text(s)) if s.contains(needle)));
-        }
-        found
-    })
 }
 
 /// The one-time agent key shown on the page ("r8k_" and 32 hex digits).
@@ -95,15 +70,15 @@ async fn home_creates_one_workspace_named_after_the_email_domain() {
     assert_eq!(wss[0].1, "example.org");
     assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, format!("/app/w/{}/start", wss[0].2)));
     assert_eq!(t.get("/app", Some(&c)).await.location(), r.location(), "coming back goes to the same workspace");
-    assert_eq!(count(&t, "SELECT count(*) FROM workspaces"), 1);
-    assert_eq!(count(&t, &format!("SELECT count(*) FROM members WHERE user_id = {uid} AND role = 'owner'")), 1);
+    assert_eq!(t.count("SELECT count(*) FROM workspaces"), 1);
+    assert_eq!(t.count(&format!("SELECT count(*) FROM members WHERE user_id = {uid} AND role = 'owner'")), 1);
 }
 
 #[tokio::test]
 async fn home_names_a_new_workspace_after_the_first_name() {
     let t = TestApp::new();
     let uid = crate::auth::upsert_user(t.db(), "ada@example.org", "Ada Lovelace", None);
-    let c = crate::auth::session_cookie(uid, t.db()).split(';').next().unwrap().to_string();
+    let c = crate::auth::session_cookie(uid, t.db(), &t.state.config).split(';').next().unwrap().to_string();
     t.get("/app", Some(&c)).await;
     assert_eq!(workspaces_of(t.db(), uid)[0].1, "Ada's workspace");
 }
@@ -129,7 +104,7 @@ async fn home_lists_every_workspace_when_there_are_several() {
     assert!(r.body.contains("<h1 style=\"margin-top:30px\">Your workspaces</h1>"));
     assert!(r.body.contains(&format!(r#"href="/app/w/{v1}""#)) && r.body.contains(&format!(r#"href="/app/w/{v2}""#)));
     assert!(r.body.contains("<b>Lab &lt;one&gt; &amp; co</b>") && !r.body.contains("Lab <one>"));
-    assert_eq!(count(&t, "SELECT count(*) FROM workspaces"), 2, "nothing new is created");
+    assert_eq!(t.count("SELECT count(*) FROM workspaces"), 2, "nothing new is created");
 }
 
 // ------------------------------------------------------------------ Get started and status
@@ -182,7 +157,7 @@ async fn new_agent_key_is_shown_once_and_stored_only_as_a_hash() {
     let key = shown_key(&r.body).expect("the new key is on the page");
     let label: String = t.db().lock().unwrap().query_row("SELECT label FROM keys WHERE key_hash = ?1 AND ws = ?2", params![hash(&key), ws], |r| r.get(0)).unwrap();
     assert_eq!(label, "prod-cluster");
-    assert!(!db_contains(&t, &key) && !db_contains(&t, &key[4..]), "the raw key is never stored");
+    assert!(!t.db_contains(&key) && !t.db_contains(&key[4..]), "the raw key is never stored");
 
     let later = t.get(&format!("/app/w/{view}/agents"), Some(&c)).await;
     assert_eq!(later.status, StatusCode::OK);
@@ -223,7 +198,7 @@ async fn agent_key_authorizes_uploads_until_it_is_revoked() {
     let key = shown_key(&new_key(&t, &c, &view, "ci", None).await.body).unwrap();
     let keep = shown_key(&new_key(&t, &c, &view, "prod", None).await.body).unwrap();
     assert_eq!(upload_status(&t, &key).await, StatusCode::OK);
-    assert_eq!(count(&t, &format!("SELECT count(*) FROM scans WHERE ws = {ws}")), 1);
+    assert_eq!(t.count(&format!("SELECT count(*) FROM scans WHERE ws = {ws}")), 1);
     let r = revoke(&t, &c, &view, &key, Some(BASE)).await;
     assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, format!("/app/w/{view}/agents")));
     assert_eq!(upload_status(&t, &key).await, StatusCode::UNAUTHORIZED);
@@ -251,7 +226,7 @@ async fn agent_key_forms_posted_from_another_site_are_refused() {
     for o in ["https://evil.example", "http://localhost.evil.example", "null"] {
         assert_eq!(new_key(&t, &c, &view, "x", Some(o)).await.status, StatusCode::FORBIDDEN, "Origin {o}");
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 0);
     let key = shown_key(&new_key(&t, &c, &view, "ci", None).await.body).unwrap();
     for o in ["https://evil.example", "http://localhost.evil.example"] {
         assert_eq!(revoke(&t, &c, &view, &key, Some(o)).await.status, StatusCode::FORBIDDEN, "Origin {o}");
@@ -267,7 +242,7 @@ async fn agent_key_forms_from_our_own_pages_are_accepted() {
     for o in [Some(BASE), Some("http://127.0.0.1:8088"), None] {
         assert_eq!(new_key(&t, &c, &view, "k", o).await.status, StatusCode::OK, "Origin {o:?}");
     }
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 3);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 3);
 }
 
 // ------------------------------------------------------------------ workspace isolation
@@ -290,7 +265,7 @@ async fn other_users_get_nothing_from_a_workspace_they_do_not_belong_to() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(shown_key(&r.body).is_none());
     assert_eq!(revoke(&t, &b_cookie, &view, &key, None).await.status, StatusCode::NOT_FOUND);
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 1, "no key added, none removed");
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 1, "no key added, none removed");
     assert_eq!(upload_status(&t, &key).await, StatusCode::OK);
 }
 
@@ -305,7 +280,7 @@ async fn signed_out_visitors_are_sent_to_sign_in() {
     }
     let r = t.post_form(&format!("/app/w/{view}/agents/new"), "label=x", None, None).await;
     assert_eq!(r.location(), format!("/signin?next=/app/w/{view}/agents/new"));
-    assert_eq!(count(&t, "SELECT count(*) FROM keys"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM keys"), 0);
 }
 
 #[tokio::test]
@@ -323,7 +298,7 @@ async fn creating_a_workspace_from_another_site_is_refused() {
     let (_, c) = t.user("ada@example.org");
     let r = t.post_form("/app/new", "name=Planted", Some(&c), Some("https://evil.example")).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert_eq!(count(&t, "SELECT count(*) FROM workspaces"), 0);
+    assert_eq!(t.count("SELECT count(*) FROM workspaces"), 0);
 }
 
 // ------------------------------------------------------------------ install files

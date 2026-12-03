@@ -2,7 +2,7 @@
 //! The web app runs in memory through `crate::testkit::TestApp`; reports come from the crate's own
 //! decision model (`crate::build_report`), never hand-written JSON blobs.
 use super::*;
-use crate::testkit::{Resp, TestApp};
+use crate::testkit::{form_enc, Resp, TestApp};
 use axum::http::{HeaderValue, Method};
 use proptest::prelude::*;
 
@@ -80,10 +80,6 @@ impl World {
         let (ws, key, view) = self.t.workspace(uid, "Other team");
         (uid, cookie, ws, key, view)
     }
-}
-
-pub(crate) fn form_enc(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 pub(crate) const XSS: &str = "<script>alert(\"rot8\")</script>";
@@ -608,7 +604,7 @@ async fn hostile_workspace_name_is_escaped_on_every_page() {
     let r = w.t.post_form("/app/new", &format!("name={}", form_enc(&format!("{XSS}{XSS_ATTR}"))), Some(&w.cookie), None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let view = r.location().trim_start_matches("/app/w/").trim_end_matches("/start").to_string();
-    let key: String = w.t.db().lock().unwrap().query_row("SELECT upload_key FROM workspaces WHERE view = ?1", params![view], |x| x.get(0)).unwrap();
+    let key = agent_key(&w, &view).await;
     let empty = w.get(&format!("/app/w/{view}")).await;
     assert!(empty.body.contains("No scans yet"));
     assert_escaped(&empty.body, "empty overview");
@@ -665,6 +661,14 @@ fn places_inline_lists_each_kind_once_in_order_escaped() {
 
 // ------------------------------------------------------------------ /app/new
 
+/// Creates an agent key on a workspace's Agents page and returns it (it is shown once).
+async fn agent_key(w: &World, view: &str) -> String {
+    let r = w.t.post_form(&format!("/app/w/{view}/agents/new"), "label=tests", Some(&w.cookie), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let at = r.body.find("r8k_").expect("the new key is shown");
+    r.body[at..at + 36].to_string()
+}
+
 async fn create_ws(w: &World, name: &str) -> Resp {
     w.t.post_form("/app/new", &format!("name={}", form_enc(name)), Some(&w.cookie), None).await
 }
@@ -689,12 +693,14 @@ async fn create_trims_the_name_and_makes_the_creator_owner() {
     assert!(view.chars().all(|c| c.is_ascii_hexdigit()));
     let (id, name) = ws_by(&w, &view);
     assert_eq!(name, "Payments platform");
-    let (role, key): (String, String) = w.t.db().lock().unwrap().query_row("SELECT m.role, w.upload_key FROM members m JOIN workspaces w ON w.id = m.ws WHERE m.ws = ?1 AND m.user_id = ?2",
+    let (role, stored): (String, String) = w.t.db().lock().unwrap().query_row("SELECT m.role, w.upload_key FROM members m JOIN workspaces w ON w.id = m.ws WHERE m.ws = ?1 AND m.user_id = ?2",
         params![id, w.uid], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
     assert_eq!(role, "owner");
-    assert!(key.starts_with("r8k_") && key.len() == 36);
-    // the new workspace works for its creator and its new key uploads into it
+    assert!(crate::auth::is_hash(&stored) && !stored.starts_with("r8k_"), "only the upload key's hash is stored: {stored}");
+    assert_eq!(upload(&w.t, &stored, &mixed("example.com")).await.status, StatusCode::UNAUTHORIZED, "the stored hash is not a key");
+    // the new workspace works for its creator and an agent key uploads into it
     assert_eq!(w.get(&format!("/app/w/{view}")).await.status, StatusCode::OK);
+    let key = agent_key(&w, &view).await;
     assert_eq!(upload(&w.t, &key, &mixed("example.com")).await.json()["dashboard"], format!("/app/w/{view}"));
 }
 

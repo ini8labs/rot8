@@ -219,10 +219,20 @@ async fn brand_route_serves_marks_and_refuses_traversal_through_the_router() {
     assert_eq!(r.headers["content-type"], "image/svg+xml");
     assert_eq!(r.body, asset("brands", "ini8"));
     for path in ["/assets/brands/unknown.svg", "/assets/brands/..%2Ficons%2Flock.svg", "/assets/brands/%2e%2e%2f%2e%2e%2fCargo.toml",
-                 "/assets/brands/../icons/lock.svg", "/assets/brands/github.svg/x", "/assets/brands/", "/assets/icons/lock.svg"] {
+                 "/assets/brands/../icons/lock.svg", "/assets/brands/github.svg/x", "/assets/brands/", "/assets/brands", "/assets/icons/lock.svg",
+                 "/assets/brands/..%2F..%2Fsrc%2Fmain.rs.svg", "/assets/brands/..%5C..%5CCargo.toml", "/assets/brands/%2Fetc%2Fpasswd",
+                 "/assets/brands/github.svg/..", "/assets/brands/a/b.svg", "/assets/brands/github%00.svg", "/assets/brands/github.svg%20",
+                 "/assets/brands/GITHUB.svg", "/assets/brands/rot8-mark.svg"] {
         let r = t.get(path, None).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
-        assert!(!r.body.contains("<svg"), "{path} leaked an svg");
+        assert!(!r.body.contains("<svg") && !r.body.contains("[package]") && !r.body.contains("fn main"), "{path} leaked a file");
+    }
+    // every shipped mark through the router, with its headers
+    for n in asset_names("brands") {
+        let r = t.get(&format!("/assets/brands/{n}.svg"), None).await;
+        assert_eq!((r.status, r.headers["content-type"].to_str().unwrap(), r.headers["cache-control"].to_str().unwrap()),
+                   (StatusCode::OK, "image/svg+xml", "public, max-age=86400"), "{n}");
+        assert_eq!(r.body, asset("brands", &n));
     }
 }
 

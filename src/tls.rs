@@ -9,6 +9,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme, SupportedProtocolVersion};
 use sha2::{Digest, Sha256};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -132,7 +133,17 @@ fn mysql_ssl_request(h: [u8; 4], g: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(req)
 }
 
-async fn handshake_with(host: &str, port: u16, pre: Prelude, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion], wait: Wait)
+/// Opens the TCP connection for a probe: to `host` resolved by the system, or, with `dial`, only to
+/// those addresses (already vetted by the caller; the name is not resolved again). An empty `dial`
+/// connects nowhere.
+async fn connect(host: &str, port: u16, dial: Option<&[IpAddr]>) -> std::io::Result<TcpStream> {
+    match dial {
+        None => TcpStream::connect((host, port)).await,
+        Some(ips) => TcpStream::connect(&ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect::<Vec<_>>()[..]).await,
+    }
+}
+
+async fn handshake_with(host: &str, port: u16, dial: Option<&[IpAddr]>, pre: Prelude, groups: Vec<&'static dyn SupportedKxGroup>, versions: &[&'static SupportedProtocolVersion], wait: Wait)
     -> anyhow::Result<Hs> {
     let mut p = aws_lc_rs::default_provider();
     p.kx_groups = groups;
@@ -142,7 +153,7 @@ async fn handshake_with(host: &str, port: u16, pre: Prelude, groups: Vec<&'stati
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Inspect(p)))
         .with_no_client_auth();
-    let mut tcp = timeout(wait.connect, TcpStream::connect((host, port))).await??;
+    let mut tcp = timeout(wait.connect, connect(host, port, dial)).await??;
     prelude(&mut tcp, pre, wait.reply).await?;
     let name = ServerName::try_from(host.to_string())?;
     let tls = timeout(wait.handshake, TlsConnector::from(Arc::new(cfg)).connect(name, tcp)).await??;
@@ -174,16 +185,26 @@ pub async fn probe(host: &str, port: u16) -> Endpoint {
     probe_with(host, port, Prelude::None, "").await
 }
 
+/// Like `probe`, but connects only to `addrs` (in order) and never resolves `host` again; the
+/// handshakes still name `host` (SNI). The website uses it with addresses it checked are public.
+pub async fn probe_at(host: &str, addrs: &[IpAddr], port: u16) -> Endpoint {
+    probe_dial(host, port, Some(addrs), Prelude::None, "", WAIT).await
+}
+
 /// Like `probe`, for databases: `pre` asks the server to switch to TLS first; `proto` names the database.
 pub async fn probe_with(host: &str, port: u16, pre: Prelude, proto: &str) -> Endpoint {
     probe_within(host, port, pre, proto, WAIT).await
 }
 
 async fn probe_within(host: &str, port: u16, pre: Prelude, proto: &str, wait: Wait) -> Endpoint {
+    probe_dial(host, port, None, pre, proto, wait).await
+}
+
+async fn probe_dial(host: &str, port: u16, dial: Option<&[IpAddr]>, pre: Prelude, proto: &str, wait: Wait) -> Endpoint {
     let t = Instant::now();
     let mut ep = Endpoint::new(host, port, "");
     // a host that does not answer on the port is reported once, without two slow handshakes
-    let down = match timeout(wait.reach, TcpStream::connect((host, port))).await {
+    let down = match timeout(wait.reach, connect(host, port, dial)).await {
         Ok(Ok(_)) => None,
         Ok(Err(e)) => Some(if e.to_string().contains("refused") { "Connection refused".into() } else { e.to_string() }),
         Err(_) => Some("No answer on this port".to_string()),
@@ -192,8 +213,8 @@ async fn probe_within(host: &str, port: u16, pre: Prelude, proto: &str, wait: Wa
         ep.error = down;
     } else {
         let all = &[&rustls::version::TLS13, &rustls::version::TLS12][..];
-        let pq = handshake_with(host, port, pre, vec![kx_group::X25519MLKEM768], &[&rustls::version::TLS13], wait).await;
-        let classic = handshake_with(host, port, pre, vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], all, wait).await;
+        let pq = handshake_with(host, port, dial, pre, vec![kx_group::X25519MLKEM768], &[&rustls::version::TLS13], wait).await;
+        let classic = handshake_with(host, port, dial, pre, vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], all, wait).await;
         merge(&mut ep, pq, classic);
     }
     if !proto.is_empty() {

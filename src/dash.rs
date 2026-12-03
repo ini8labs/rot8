@@ -1,6 +1,7 @@
 //! The dashboard: workspaces, opt-in uploads from the scanner, and the Overview, Locks, Lock,
 //! Decision model and Scans pages. Storage is one SQLite file. A workspace has two secrets: an
-//! upload key (used by `rot8 scan --upload`) and a view token (in the dashboard link).
+//! upload key (used by `rot8 scan --upload`; stored only as its SHA-256) and a view token (in the
+//! dashboard link).
 use crate::model::*;
 use crate::report::{esc, fix_tag, logo, pill, ring, CSS};
 use axum::extract::{Path, Query, State};
@@ -16,7 +17,30 @@ pub type Db = Arc<Mutex<Connection>>;
 pub fn open(path: &str) -> anyhow::Result<Db> {
     let db = open_raw(path)?;
     crate::auth::migrate(&db)?;
+    hash_upload_keys(&db)?;
     Ok(db)
+}
+
+/// Databases made before upload keys were hashed hold them in plaintext: replaces every stored key
+/// that is not already a hash with its hash, in place, so old keys keep working and none stays readable.
+fn hash_upload_keys(db: &Db) -> anyhow::Result<()> {
+    let mut c = db.lock().unwrap();
+    let tx = c.transaction()?;
+    let plain: Vec<(i64, String)> = tx.prepare("SELECT id, upload_key FROM workspaces")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?
+        .into_iter().filter(|(_, k): &(i64, String)| !crate::auth::is_hash(k)).collect();
+    for (id, key) in plain {
+        tx.execute("UPDATE workspaces SET upload_key = ?1 WHERE id = ?2", params![crate::auth::hash(&key), id])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// A new workspace's upload key: the key itself (never stored) and what is stored (its hash).
+pub fn new_upload_key() -> (String, String) {
+    let key = format!("r8k_{}", token());
+    let stored = crate::auth::hash(&key);
+    (key, stored)
 }
 
 fn open_raw(path: &str) -> anyhow::Result<Db> {
@@ -44,7 +68,7 @@ pub fn auth_ws(db: &Db, headers: &HeaderMap) -> Option<(i64, String)> {
     let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "))?.to_string();
     if key.is_empty() { return None; }
     if let Some(r) = crate::auth::ws_for_key(db, &key) { return Some(r); }
-    db.lock().unwrap().query_row("SELECT id, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten()
+    db.lock().unwrap().query_row("SELECT id, view FROM workspaces WHERE upload_key = ?1", params![crate::auth::hash(&key)], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten()
 }
 
 /// The dashboard shell for pages outside this module (the live view).
@@ -165,13 +189,13 @@ pub struct NewWs {
     name: String,
 }
 
-pub async fn create(State(db): State<Db>, user: crate::auth::User, headers: HeaderMap, Form(f): Form<NewWs>) -> Response {
-    if !crate::auth::same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
+pub async fn create(State(db): State<Db>, State(cfg): State<Arc<crate::auth::Config>>, user: crate::auth::User, headers: HeaderMap, Form(f): Form<NewWs>) -> Response {
+    if !crate::auth::same_origin(&cfg, &headers) { return StatusCode::FORBIDDEN.into_response(); }
     let name: String = f.name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
     if name.is_empty() { return Redirect::to("/app").into_response(); }
-    let (key, view) = (format!("r8k_{}", token()), token());
+    let ((_, stored), view) = (new_upload_key(), token());
     let c = db.lock().unwrap();
-    c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", params![name, key, view, crate::now_string()]).ok();
+    c.execute("INSERT INTO workspaces (name, upload_key, view, created) VALUES (?1, ?2, ?3, ?4)", params![name, stored, view, crate::now_string()]).ok();
     let id = c.last_insert_rowid();
     c.execute("INSERT INTO members (ws, user_id, role) VALUES (?1, ?2, 'owner')", params![id, user.id]).ok();
     drop(c);
