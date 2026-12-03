@@ -193,7 +193,9 @@ pub async fn upload(State(db): State<Db>, State(live): State<crate::live::Live>,
         params![ws, r.when, r.target, r.mode, r.score, c.now as i64, c.next as i64, c.later as i64, c.vendor as i64, c.safe as i64, r.locks.len() as i64, r.findings as i64, json]).ok();
     if let Some(run) = headers.get("x-rot8-run").and_then(|h| h.to_str().ok()) {
         crate::live::push(&live, run, serde_json::json!({"t": "done", "score": r.score, "locks": r.locks.len(), "findings": r.findings, "ring": ring(r.score),
-            "counts": {"now": c.now, "next": c.next, "later": c.later, "vendor": c.vendor, "safe": c.safe}, "dashboard": format!("/app/w/{view}")}));
+            "counts": {"now": c.now, "next": c.next, "later": c.later, "vendor": c.vendor, "safe": c.safe}, "dashboard": format!("/app/w/{view}"),
+            "top": r.locks.iter().enumerate().filter(|(_, l)| l.priority != Prio::Safe).take(4).map(|(i, l)| serde_json::json!({"i": i, "title": l.title, "what": l.what,
+                "prio": l.priority.label(), "cls": match l.priority { Prio::Now => "now", Prio::Next => "next", _ => "later" }, "action": l.action})).collect::<Vec<_>>()}));
     }
     Json(serde_json::json!({"ok": true, "dashboard": format!("/app/w/{view}")})).into_response()
 }
@@ -207,7 +209,7 @@ pub async fn overview(State(db): State<Db>, State(live): State<crate::live::Live
     let banner = crate::live::running(&live, ws.id).map(|(id, t)| format!(
         "<a href=\"/app/w/{view}/live/{id}\" style=\"display:flex;align-items:center;gap:10px;margin:0 0 18px;padding:12px 16px;border-radius:12px;background:#eef4ff;color:#1d4ed8;font-weight:600;font-size:14px\"><span style=\"width:9px;height:9px;border-radius:50%;background:#2563eb\"></span>A scan of {} is running now. Watch it live →</a>", esc(&t))).unwrap_or_default();
     let s = scans(&db, ws.id);
-    let Some((_, at, target, _, r)) = s.first() else {
+    let Some((sid, at, target, _, r)) = s.first() else {
         return if banner.is_empty() { empty(&ws, "Overview") } else { shell(&ws, "Overview", 0, 0, &format!("<h1>{}</h1>{banner}<p class=\"leadx\">The first scan is running. Results land here when it finishes.</p>", esc(&ws.name))).into_response() };
     };
     let c = &r.counts;
@@ -223,13 +225,13 @@ pub async fn overview(State(db): State<Db>, State(live): State<crate::live::Live
         "<div class=\"top\"><div class=\"rk\">{}</div><div><a href=\"/app/w/{v}/lock/{i}\" style=\"font-size:14.5px;font-weight:600;color:var(--ink)\">{}</a><div class=\"mono muted\" style=\"margin-top:5px;font-size:12px\">{} · {}</div></div><div style=\"font-size:13.5px;line-height:1.45;color:var(--body)\">{}</div><div>{}</div></div>",
         l.rank, esc(&l.title), esc(&l.algorithm), esc(&l.places.first().map(|p| p.kind.clone()).unwrap_or_default()), esc(&l.action), fix_tag(&l.fix), v = ws.view)).collect::<String>();
     let sources = r.engines.iter().map(|e| format!("{} {} ", e.items, if e.what == "Outside" { "endpoints" } else { "files" })).collect::<Vec<_>>().join(" · ");
-    let body = format!(r#"{banner}<div class="ph"><div><h1>Overview</h1><div class="meta">Last scan {at} · {target}</div></div><div style="display:flex;gap:10px"><a class="btn" href="/app/w/{v}/cbom">Download CBOM</a><a class="btn dark" href="/app/w/{v}/upload">New scan</a></div></div>
+    let body = format!(r#"{banner}<div class="ph"><div><h1>Overview</h1><div class="meta">Last scan <a href="/app/w/{v}/scan/{sid}">{at} · {target}</a></div></div><div style="display:flex;gap:10px"><a class="btn" href="/app/w/{v}/cbom">Download CBOM</a><a class="btn dark" href="/app/w/{v}/upload">New scan</a></div></div>
 <p class="leadx"><b>{nowline}</b> {quickline}</p>
 <div class="grid2"><div class="c"><div class="row"><h2>Readiness</h2>{delta}</div><div style="display:flex;align-items:center;gap:28px;margin-top:18px;flex-wrap:wrap">{ring}<div style="flex:1 1 160px;min-width:0">{trend}</div></div></div>
 <div class="c"><div class="row"><h2>{total} locks</h2><span class="muted" style="font-size:13px">{findings} findings, merged</span></div><div class="bar">{bar}</div><div class="leg">{leg}</div>
 <div class="muted" style="font-size:13px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line2)">{sources}</div></div></div>
 {rotate}{scanned}"#,
-        banner = banner, scanned = crate::report::scanned_table(r), at = esc(at), target = esc(target), v = ws.view, total = total,
+        banner = banner, sid = sid, scanned = crate::report::scanned_table(r), at = esc(at), target = esc(target), v = ws.view, total = total,
         rotate = if c.now > 0 {
             format!("<div class=\"c\" style=\"margin-top:20px\"><div class=\"row\"><h2>Rotate now</h2><a href=\"/app/w/{v}/locks?p=now\" style=\"font-size:13.5px;font-weight:600\">See all {n} →</a></div><div style=\"font-size:13.5px;color:var(--body);margin:4px 0 14px\">Ranked by exposure first, then by the size of the fix.</div>{tops}</div>", v = ws.view, n = c.now)
         } else {
@@ -273,11 +275,25 @@ pub async fn lock(State(db): State<Db>, Path((view, idx)): Path<(String, usize)>
     let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
     let Some(l) = s.first().and_then(|x| x.4.locks.get(idx)).cloned() else { return (StatusCode::NOT_FOUND, "No such lock").into_response() };
+    let back = format!("/app/w/{}/locks", ws.view);
+    lock_page(&ws, &l, &back, "Locks", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len())
+}
+
+/// A lock from a specific scan.
+pub async fn scan_lock(State(db): State<Db>, Path((view, sid, idx)): Path<(String, i64, usize)>) -> Response {
+    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+    let s = scans(&db, ws.id);
+    let Some(l) = s.iter().find(|x| x.0 == sid).and_then(|x| x.4.locks.get(idx)).cloned() else { return (StatusCode::NOT_FOUND, "No such lock").into_response() };
+    let back = format!("/app/w/{}/scan/{sid}", ws.view);
+    lock_page(&ws, &l, &back, "Scan", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len())
+}
+
+fn lock_page(ws: &Ws, l: &Lock, back: &str, back_label: &str, nlocks: usize, nscans: usize) -> Response {
     let hits = l.hits.iter().map(|h| format!("<div class=\"top\" style=\"grid-template-columns:56px minmax(0,1fr) auto\"><span class=\"mono\" style=\"color:#1d4ed8;font-weight:600\">{}</span><div><b style=\"font-size:14px;color:var(--ink)\">{}</b><div style=\"font-size:13px;color:var(--body);margin-top:3px\">{}</div></div><span class=\"muted\" style=\"font-size:12.5px\">{}</span></div>",
         esc(&h.rule), esc(&h.title), esc(&h.detail), esc(&h.effect))).collect::<String>();
     let places = l.places.iter().map(|p| format!("<div style=\"padding:12px 0;border-top:1px solid var(--line2)\"><b style=\"font-size:13.5px;color:var(--ink)\">{}</b><div class=\"mono\" style=\"margin-top:4px;font-size:12px;word-break:break-all\">{}</div><div class=\"muted\" style=\"font-size:12px;margin-top:3px\">{}</div></div>",
         esc(&p.kind), esc(&p.path), esc(&p.how))).collect::<String>();
-    let body = format!(r#"<div class="meta" style="margin:0 0 10px"><a href="/app/w/{v}/locks">Locks</a> ›</div><div class="ph"><div><h1>{title}</h1><div class="meta">{what} · {pill} {fix}</div></div></div>
+    let body = format!(r#"<div class="meta" style="margin:0 0 10px"><a href="{back}">{back_label}</a> ›</div><div class="ph"><div><h1>{title}</h1><div class="meta">{what} · {pill} {fix}</div></div></div>
 <p class="leadx">{action}</p>
 <div style="display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap;margin-top:26px"><div style="flex:999 1 520px;min-width:0">
 <div class="c"><div class="row"><h2>Why it ranks here</h2><a href="/app/w/{v}/rules" style="font-size:13.5px;font-weight:600">Open the decision model →</a></div><div style="margin-top:10px">{hits}</div></div>
@@ -286,10 +302,10 @@ pub async fn lock(State(db): State<Db>, Path((view, idx)): Path<(String, usize)>
 <div class="c" style="margin-top:20px"><h2>Inputs to the decision</h2><div style="padding:12px 0;border-top:1px solid var(--line2);margin-top:8px"><div class="muted" style="font-size:12.5px">Must stay secret</div><b style="font-size:14px;color:var(--ink)">{years} years{assumed}</b></div>
 <div style="padding:12px 0;border-top:1px solid var(--line2)"><div class="muted" style="font-size:12.5px">Planning year</div><b style="font-size:14px;color:var(--ink)">2030</b><div style="font-size:12.5px;color:var(--body)">NIST IR 8547 (draft)</div></div>
 <div style="padding:12px 0;border-top:1px solid var(--line2)"><div class="muted" style="font-size:12.5px">Algorithm</div><b class="mono">{alg}</b></div></div></div></div>"#,
-        v = ws.view, title = esc(&l.title), what = esc(&l.what), pill = pill(l.priority, if l.rank > 0 { Some(format!("Rotate now · #{}", l.rank)) } else { None }.as_deref()),
+        v = ws.view, back = back, back_label = back_label, title = esc(&l.title), what = esc(&l.what), pill = pill(l.priority, if l.rank > 0 { Some(format!("Rotate now · #{}", l.rank)) } else { None }.as_deref()),
         fix = fix_tag(&l.fix), action = esc(&l.action), hits = hits, np = l.places.len(), s = if l.places.len() == 1 { "" } else { "s" }, places = places,
         years = l.data_years, assumed = if l.assumed { " (assumed, not answered)" } else { "" }, alg = esc(&l.algorithm));
-    shell(&ws, "Locks", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
+    shell(ws, if back_label == "Locks" { "Locks" } else { "Scans" }, nlocks, nscans, &body).into_response()
 }
 
 pub async fn rules(State(db): State<Db>, Path(view): Path<String>) -> Response {
@@ -312,14 +328,70 @@ pub async fn rules(State(db): State<Db>, Path(view): Path<String>) -> Response {
     shell(&ws, "Decision model", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
 }
 
-pub async fn scan_list(State(db): State<Db>, Path(view): Path<String>) -> Response {
+pub async fn scan_list(State(db): State<Db>, State(live): State<crate::live::Live>, Path(view): Path<String>) -> Response {
     let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
     let s = scans(&db, ws.id);
-    let rows = s.iter().map(|(_, at, target, score, r)| format!("<tr><td>{}</td><td class=\"name\"><b>{}</b><span>{}</span></td><td><b style=\"color:var(--ink)\">{score}</b></td><td>{} now · {} next · {} later · {} vendor · {} safe</td><td>{} findings → {} locks</td></tr>",
-        esc(at), esc(target), esc(&r.mode), r.counts.now, r.counts.next, r.counts.later, r.counts.vendor, r.counts.safe, r.findings, r.locks.len())).collect::<String>();
-    let body = format!(r#"<div class="ph"><div><h1>Scans</h1><div class="meta">{} uploaded</div></div><a class="btn dark" href="/app/w/{}/upload">New scan</a></div>
-<section class="card"><div class="scroll"><table><thead><tr><th>When</th><th>Target</th><th>Score</th><th>Locks by priority</th><th>Merged</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#, s.len(), ws.view);
+    let v = &ws.view;
+    let running = crate::live::running(&live, ws.id).map(|(id, t)| format!(
+        "<a class=\"srow\" href=\"/app/w/{v}/live/{id}\"><span class=\"pill\" style=\"background:#eef4ff;color:#1d4ed8\">● Live</span><span><b>{}</b><small>Running now · open the live view</small></span><span></span><span class=\"muted\">→</span></a>", esc(&t))).unwrap_or_default();
+    let rows = s.iter().map(|(id, at, target, score, r)| {
+        let col = if *score >= 80 { "#067647" } else if *score >= 50 { "#b54708" } else { "#b42318" };
+        let imgs = r.engines.iter().filter(|e| e.name.starts_with("rot8 image")).count();
+        let repos = r.engines.iter().filter(|e| e.name.starts_with("rot8 file scan")).count();
+        let scope = [if r.endpoints.is_empty() { String::new() } else { format!("{} endpoints", r.endpoints.len()) },
+                     if repos > 0 { format!("{repos} repos") } else { String::new() }, if imgs > 0 { format!("{imgs} images") } else { String::new() }]
+                     .into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        format!("<a class=\"srow\" href=\"/app/w/{v}/scan/{id}\"><b class=\"sc\" style=\"color:{col}\">{score}</b><span><b>{}</b><small>{} · {}</small></span>\
+<span class=\"cnt\">{} now · {} next · {} later · {} vendor · {} safe<small>{} findings → {} locks</small></span><span class=\"muted\">→</span></a>",
+            esc(target), esc(at), if scope.is_empty() { esc(&r.mode) } else { scope }, r.counts.now, r.counts.next, r.counts.later, r.counts.vendor, r.counts.safe, r.findings, r.locks.len())
+    }).collect::<String>();
+    let body = format!(r#"<style>.srow{{display:grid;grid-template-columns:64px minmax(0,1.4fr) minmax(0,1.2fr) 20px;gap:16px;align-items:center;padding:16px 20px;border-top:1px solid var(--line2);color:var(--text)}}
+.srow:first-child{{border-top:0}}.srow:hover{{background:var(--ground)}}.srow b{{color:var(--ink);font-size:14.5px}}.srow small{{display:block;font-size:12.5px;color:var(--muted);margin-top:3px}}
+.srow .sc{{font-family:'Inter Tight',Inter,sans-serif;font-size:26px;font-weight:600}}.srow .cnt{{font-size:13px;color:var(--body)}}
+@media (max-width:720px){{.srow{{grid-template-columns:54px 1fr}}.srow .cnt,.srow>span:last-child{{display:none}}}}</style>
+<div class="ph"><div><h1>Scans</h1><div class="meta">{n} uploaded · open any scan for its images, repositories, endpoints and locks</div></div><a class="btn dark" href="/app/w/{v}/upload">New scan</a></div>
+<section class="card" style="overflow:hidden">{running}{rows}</section>"#, n = s.len());
     shell(&ws, "Scans", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
+}
+
+/// One scan: its score, everything it looked at, and every lock, as it was at the time.
+pub async fn scan_page(State(db): State<Db>, Path((view, sid)): Path<(String, i64)>) -> Response {
+    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+    let s = scans(&db, ws.id);
+    let Some((_, at, target, _, r)) = s.iter().find(|x| x.0 == sid) else { return (StatusCode::NOT_FOUND, "No such scan").into_response() };
+    let v = &ws.view;
+    let c = &r.counts;
+    let stats = [("Rotate now", c.now, "#b42318"), ("Next", c.next, "#b54708"), ("Later", c.later, "#475069"), ("Vendor", c.vendor, "#475069"), ("Safe", c.safe, "#067647")]
+        .iter().map(|(n, k, col)| format!("<div class=\"stat\"><b style=\"color:{col}\">{k}</b><span>{n}</span></div>")).collect::<String>();
+    let rows = r.locks.iter().enumerate().map(|(i, l)| format!(
+        "<tr><td>{}</td><td class=\"name\"><b><a href=\"/app/w/{v}/scan/{sid}/lock/{i}\" style=\"color:var(--ink)\">{}</a></b><span>{}</span></td><td><span class=\"mono\">{}</span></td><td class=\"places\">{}</td><td>{}</td></tr>",
+        pill(l.priority, if l.rank > 0 { Some(format!("Rotate now · #{}", l.rank)) } else { None }.as_deref()), esc(&l.title), esc(&l.what), esc(&l.algorithm),
+        l.places.iter().take(2).map(|p| format!("<div><span class=\"k\">{}</span> <span class=\"mono\">{}</span></div>", esc(&p.kind), esc(&p.path))).collect::<String>(),
+        fix_tag(&l.fix))).collect::<String>();
+    let body = format!(r#"<div class="meta" style="margin:0 0 10px"><a href="/app/w/{v}/scans">Scans</a> ›</div>
+<div class="ph"><div><h1>{t}</h1><div class="meta">Scanned {at} · {mode}</div></div><div style="display:flex;gap:10px;flex-wrap:wrap"><a class="btn" href="/app/w/{v}/scan/{sid}/cbom">Download CBOM</a><a class="btn dark" href="/app/w/{v}/scan/{sid}/report" target="_blank" rel="noopener">Full report</a></div></div>
+<section class="card sum">{ring}<div style="flex:1 1 320px;min-width:0"><div class="verdict">{verdict}</div><p class="lead">{locks} locks from {findings} findings.</p></div><div class="stats">{stats}</div></section>
+{scanned}
+<section class="card"><div class="head"><h2>Locks</h2><p>Open any lock for the rules that fired and where it was found.</p></div><div class="scroll"><table><thead><tr><th>Priority</th><th>Lock</th><th>Algorithm</th><th>Found in</th><th>Fix</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#,
+        t = esc(target), at = esc(at), mode = esc(&r.mode), ring = ring(r.score), locks = r.locks.len(), findings = r.findings, scanned = crate::report::scanned_table(r),
+        verdict = if c.now > 0 { format!("{} to rotate now", if c.now == 1 { "1 lock".to_string() } else { format!("{} locks", c.now) }) } else { "Nothing to rotate now".into() });
+    shell(&ws, "Scans", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
+}
+
+pub async fn scan_report(State(db): State<Db>, Path((view, sid)): Path<(String, i64)>) -> Response {
+    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+    match scans(&db, ws.id).into_iter().find(|x| x.0 == sid) {
+        Some((_, _, _, _, r)) => Html(crate::report::html(&r, false)).into_response(),
+        None => (StatusCode::NOT_FOUND, "No such scan").into_response(),
+    }
+}
+
+pub async fn scan_cbom(State(db): State<Db>, Path((view, sid)): Path<(String, i64)>) -> Response {
+    let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+    match scans(&db, ws.id).into_iter().find(|x| x.0 == sid) {
+        Some((_, _, _, _, r)) => ([("content-disposition", "attachment; filename=\"rot8-cbom.json\"")], Json(crate::report::cbom(&r))).into_response(),
+        None => (StatusCode::NOT_FOUND, "No such scan").into_response(),
+    }
 }
 
 pub async fn cbom(State(db): State<Db>, Path(view): Path<String>) -> Response {

@@ -151,6 +151,7 @@ async fn probe_all(hosts: &[discover::HostInfo]) -> Vec<Endpoint> {
 pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_osint: bool, limit: usize) -> (Vec<Endpoint>, Vec<Finding>, EngineRun, Vec<String>) {
     let t = Instant::now();
     progress::emit(serde_json::json!({"t": "stage", "id": "discovery", "status": "start", "label": format!("Finding public hostnames for {domain}")}));
+    progress::emit(serde_json::json!({"t": "now", "text": format!("Finding public hostnames for {domain}"), "sub": "Certificate logs, passive DNS, 300 common names, the site's own links"}));
     let disc = discover::discover(domain, extra, use_osint).await;
     let mut hosts = disc.hosts.clone();
     let skipped = hosts.len().saturating_sub(limit);
@@ -158,6 +159,7 @@ pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_o
     progress::emit(serde_json::json!({"t": "hosts", "count": hosts.len(), "candidates": disc.candidates}));
     progress::emit(serde_json::json!({"t": "stage", "id": "discovery", "status": "done"}));
     progress::emit(serde_json::json!({"t": "stage", "id": "endpoints", "status": "start", "label": format!("Handshakes with {} hosts", hosts.len())}));
+    progress::emit(serde_json::json!({"t": "now", "text": format!("Checking {} public endpoints of {domain}", hosts.len()), "sub": "Two TLS handshakes each: hybrid post-quantum only, then classical"}));
     let mut eps = probe_all(&hosts).await;
     // second round: names listed inside the certificates we just saw
     let seen: std::collections::BTreeSet<String> = disc.hosts.iter().map(|h| h.name.clone()).collect();
@@ -191,7 +193,10 @@ pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_o
         notes.push(format!("Self-hosted mail servers ({}) are listed but not checked yet: SMTP STARTTLS comes in the next version.",
             disc.mx.iter().filter(|m| m.provider.is_none()).map(|m| m.name.clone()).collect::<Vec<_>>().join(", ")));
     }
-    let run = EngineRun { name: "rot8 discovery + TLS probe (rustls + aws-lc-rs)".into(), what: "Outside".into(), status: "ok".into(), items: eps.len(), secs: t.elapsed().as_secs_f32(), note: String::new(), target: domain.into(), ..Default::default() };
+    let reach = eps.iter().filter(|e| e.error.is_none()).count();
+    let pq = eps.iter().filter(|e| e.error.is_none() && e.pq).count();
+    let run = EngineRun { name: "rot8 discovery + TLS probe (rustls + aws-lc-rs)".into(), what: "Outside".into(), status: "ok".into(), items: eps.len(), secs: t.elapsed().as_secs_f32(), note: String::new(), target: domain.into(),
+        detail: format!("{pq} of {reach} reachable endpoints offer hybrid post-quantum key exchange{}", if eps.len() > reach { format!("; {} did not answer", eps.len() - reach) } else { String::new() }), ..Default::default() };
     (eps, findings, run, notes)
 }
 
@@ -238,6 +243,10 @@ async fn connect(url: &str, key: &str) -> anyhow::Result<()> {
     { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?; }
     println!("\n  Connected to {name} at {base}.\n  Every scan from this machine now uploads its inventory automatically: algorithms, key sizes,\n  hostnames, file paths and rules. Never keys, never code. Skip one run with --no-upload; stop with rot8 disconnect.\n");
     Ok(())
+}
+
+fn run_files(engines: &[EngineRun]) -> usize {
+    engines.iter().rev().find(|e| e.name.starts_with("rot8 file scan")).map(|e| e.items).unwrap_or(0)
 }
 
 fn engine_event(run: &EngineRun, target: &str, findings: usize) {
@@ -306,6 +315,7 @@ async fn main() -> anyhow::Result<()> {
             anyhow::ensure!(discover::valid_domain(&d), "not a domain: {domain}");
             term::header("check");
             let live = go_live(&d, "check", &upload, &key, yes, no_upload).await;
+            progress::emit(serde_json::json!({"t": "plan", "domain": d, "repos": [], "images": []}));
             let (eps, f, run, notes) = outside(&d, &hosts, &ssh, !no_ct, limit).await;
             term::engine(&run);
             let r = build_report(&d, "check", eps, f, vec![run], notes, data_years);
@@ -321,6 +331,8 @@ async fn main() -> anyhow::Result<()> {
             let mut outside_findings = vec![];
             let target = domain.clone().map(|d| discover::clean(&d)).unwrap_or_else(|| repos.first().map(|p| p.display().to_string()).or_else(|| images.first().cloned()).unwrap_or_default());
             let live = go_live(&target, "scan", &upload, &key, yes, no_upload).await;
+            progress::emit(serde_json::json!({"t": "plan", "domain": domain.as_ref().map(|d| discover::clean(d)),
+                "repos": repos.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(), "images": images}));
             if let Some(d) = &domain {
                 let d = discover::clean(d);
                 anyhow::ensure!(discover::valid_domain(&d), "not a domain: {d}");
@@ -332,20 +344,27 @@ async fn main() -> anyhow::Result<()> {
             if !repos.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "repos", "status": "start", "label": format!("Scanning {} repositories", repos.len())})); }
             for repo in &repos {
                 let t = Instant::now();
+                progress::emit(serde_json::json!({"t": "repo", "target": repo.display().to_string(), "status": "start"}));
+                progress::emit(serde_json::json!({"t": "now", "text": format!("Scanning {}", repo.display()), "sub": "Keys, certificates, TLS and SSH configs, RSA and ECC in code"}));
                 let (f, nfiles) = files::scan_dir(repo, "Repo");
                 let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32(), note: String::new(), target: repo.display().to_string(), ..Default::default() };
                 term::engine(&run);
                 engine_event(&run, &repo.display().to_string(), f.len());
+                let nf = f.len();
                 findings.extend(f); engines.push(run);
                 let (tf, trun) = engines::theia("dir", &repo.display().to_string()).await;
                 term::engine(&trun);
                 engine_event(&trun, &repo.display().to_string(), tf.len());
+                progress::emit(serde_json::json!({"t": "repo", "target": repo.display().to_string(), "status": "done", "files": run_files(&engines),
+                    "findings": nf + tf.len(), "assets": trun.items, "left_out": trun.left_out, "theia": trun.status}));
                 findings.extend(tf); engines.push(trun);
             }
             if !repos.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "repos", "status": "done"})); }
             if !images.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "images", "status": "start", "label": format!("Scanning {} container images", images.len())})); }
             for img in &images {
                 let t = Instant::now();
+                progress::emit(serde_json::json!({"t": "image", "target": img, "status": "start"}));
+                progress::emit(serde_json::json!({"t": "now", "text": format!("Reading {img}"), "sub": "Package list from the registry, then crypto assets with cbomkit-theia"}));
                 let (info, (tf, trun)) = tokio::join!(imageinfo::inspect(img), engines::theia("image", img));
                 let irun = EngineRun { name: "rot8 image check (TLS library)".into(), what: "Image".into(), items: info.tls.len(),
                     status: match &info.error { Some(e) => format!("failed: {e}"), None => "ok".into() }, secs: t.elapsed().as_secs_f32(),
@@ -362,6 +381,8 @@ async fn main() -> anyhow::Result<()> {
                 engines.push(irun);
                 term::engine(&trun);
                 engine_event(&trun, img, tf.len());
+                progress::emit(serde_json::json!({"t": "image", "target": img, "status": "done", "os": info.os, "lib": info.lib, "capable": info.capable,
+                    "summary": info.summary, "error": info.error, "assets": trun.items, "left_out": trun.left_out, "theia": trun.status, "mb": info.bytes / 1_000_000}));
                 findings.extend(tf); engines.push(trun);
             }
             if !images.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "images", "status": "done"})); }

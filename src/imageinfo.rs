@@ -162,7 +162,9 @@ async fn inspect_inner(image: &str, info: &mut ImageInfo) -> anyhow::Result<()> 
     let layers = m.get("layers").and_then(|l| l.as_array()).cloned().unwrap_or_default();
     anyhow::ensure!(!layers.is_empty(), "no layers in the manifest");
     let mut files: BTreeMap<String, String> = BTreeMap::new();
-    for l in layers {
+    let total = layers.len();
+    for (i, l) in layers.into_iter().enumerate() {
+        crate::progress::emit(serde_json::json!({"t": "now", "text": format!("Reading {image}"), "sub": format!("Layer {} of {total} · {:.0} MB so far", i + 1, info.bytes as f64 / 1e6)}));
         let d = l.get("digest").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mt = l.get("mediaType").and_then(|v| v.as_str()).unwrap_or("");
         if mt.contains("zstd") { continue; }

@@ -102,7 +102,7 @@ pub fn scanned_table(r: &Report) -> String {
         write!(rows, "<tr><td class=\"name\"><b class=\"mono\" style=\"font-size:13px\">{}</b><span>{label}</span></td><td style=\"font-size:13px\">{what}</td><td style=\"font-size:13px;max-width:380px\">{detail}</td><td>{lockcell}</td></tr>", esc(&t)).ok();
     }
     format!(r#"<section class="card"><div class="head"><h2>What was scanned</h2><p>Every domain, repository and image, what ran on it and what it found. Locks counts exclude safe ones.</p></div>
-<div class="scroll"><table><thead><tr><th>Target</th><th>Engines</th><th>Finding</th><th>Locks</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#)
+<div class="scroll"><table style="table-layout:fixed"><colgroup><col style="width:21%"><col style="width:34%"><col style="width:37%"><col style="width:8%"></colgroup><thead><tr><th>Target</th><th>Engines</th><th>Finding</th><th>Locks</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#)
 }
 
 pub fn html(r: &Report, web: bool) -> String {
