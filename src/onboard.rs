@@ -134,7 +134,7 @@ pub struct NewKey {
 }
 
 pub async fn key_new(State(db): State<Db>, user: User, headers: HeaderMap, Path(view): Path<String>, Form(f): Form<NewKey>) -> Response {
-    if headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).map(|o| o != base_url() && !o.starts_with("http://localhost")).unwrap_or(false) { return StatusCode::FORBIDDEN.into_response(); }
+    if !crate::auth::same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
     let Some(ws) = ws_for(&db, &view, &user) else { return StatusCode::NOT_FOUND.into_response() };
     let label: String = f.label.trim().chars().filter(|c| !c.is_control()).take(60).collect();
     let key = format!("r8k_{}", hex::encode(rand::random::<[u8; 16]>()));
@@ -152,10 +152,16 @@ pub struct Revoke {
     id: String,
 }
 
-pub async fn key_revoke(State(db): State<Db>, user: User, Path(view): Path<String>, Form(f): Form<Revoke>) -> Response {
+pub async fn key_revoke(State(db): State<Db>, user: User, headers: HeaderMap, Path(view): Path<String>, Form(f): Form<Revoke>) -> Response {
+    if !crate::auth::same_origin(&headers) { return StatusCode::FORBIDDEN.into_response(); }
     let Some(ws) = ws_for(&db, &view, &user) else { return StatusCode::NOT_FOUND.into_response() };
     db.lock().unwrap().execute("DELETE FROM keys WHERE ws = ?1 AND substr(key_hash, 1, 12) = ?2", params![ws.id, f.id]).ok();
     Redirect::to(&format!("/app/w/{view}/agents")).into_response()
+}
+
+/// How long ago, for the agents table: "just now", minutes up to two hours, hours up to two days, then days.
+fn ago(d: i64) -> String {
+    if d < 120 { "just now".to_string() } else if d < 7200 { format!("{} min ago", d / 60) } else if d < 172800 { format!("{} h ago", d / 3600) } else { format!("{} days ago", d / 86400) }
 }
 
 fn agents_page(db: &Db, ws: &crate::dash::Ws, fresh: Option<(String, String)>) -> Html<String> {
@@ -164,10 +170,10 @@ fn agents_page(db: &Db, ws: &crate::dash::Ws, fresh: Option<(String, String)>) -
         let mut st = c.prepare("SELECT substr(key_hash, 1, 12), label, created, last_used FROM keys WHERE ws = ?1 ORDER BY created DESC").unwrap();
         st.query_map(params![ws.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().filter_map(|x| x.ok()).collect()
     };
-    let ago = |t: i64| { let d = now() - t; if d < 120 { "just now".to_string() } else if d < 7200 { format!("{} min ago", d / 60) } else if d < 172800 { format!("{} h ago", d / 3600) } else { format!("{} days ago", d / 86400) } };
+    let since = |t: i64| ago(now() - t);
     let list = rows.iter().map(|(id, label, created, used)| format!(
         r#"<tr><td class="name"><b>{}</b><span>created {}</span></td><td>{}</td><td><form method="post" action="/app/w/{v}/agents/revoke"><input type="hidden" name="id" value="{id}"><button class="btn" type="submit" style="height:32px">Revoke</button></form></td></tr>"#,
-        esc(label), ago(*created), used.map(ago).map(|s| format!("last used {s}")).unwrap_or_else(|| "never used".into()), v = ws.view)).collect::<String>();
+        esc(label), since(*created), used.map(since).map(|s| format!("last used {s}")).unwrap_or_else(|| "never used".into()), v = ws.view)).collect::<String>();
     let fresh = fresh.map(|(l, k)| format!(r#"<div class="keybox"><b>Agent key for {}</b>, shown once. Copy it now:{}</div>"#, esc(&l), cmd(&k))).unwrap_or_default();
     page_shell(db, ws, "Agents", &format!(r#"<style>{START_CSS}</style><div class="ph"><div><h1>Agents</h1><div class="meta">Machines connected with rot8 login and keys for Docker, Kubernetes and CI</div></div><a class="btn dark" href="/app/w/{v}/start">Add an agent</a></div>
 {fresh}<section class="card"><div class="scroll"><table><thead><tr><th>Agent</th><th>Activity</th><th></th></tr></thead><tbody>{list}</tbody></table></div>
