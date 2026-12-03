@@ -52,6 +52,9 @@ enum Cmd {
         /// Upload without asking
         #[arg(long)]
         yes: bool,
+        /// Do not upload this run, even if this machine is connected to a workspace
+        #[arg(long)]
+        no_upload: bool,
         #[arg(long, default_value = "rot8-out")]
         out: PathBuf,
     },
@@ -83,9 +86,23 @@ enum Cmd {
         /// Upload without asking
         #[arg(long)]
         yes: bool,
+        /// Do not upload this run, even if this machine is connected to a workspace
+        #[arg(long)]
+        no_upload: bool,
         #[arg(long, default_value = "rot8-out")]
         out: PathBuf,
     },
+    /// Connect this machine to a dashboard workspace: from then on every scan uploads its inventory
+    Connect {
+        /// Dashboard address, e.g. https://rot8.io or http://localhost:8088
+        #[arg(long)]
+        url: String,
+        /// Workspace upload key (r8k_...)
+        #[arg(long)]
+        key: String,
+    },
+    /// Stop uploading: forget the connected workspace
+    Disconnect,
     /// Run the Rot8 website locally (domain check in the browser)
     Serve {
         #[arg(long, default_value_t = 8088)]
@@ -182,13 +199,52 @@ fn write_out(r: &Report, out: &PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+    base.join("rot8").join("config.json")
+}
+
+fn connected() -> Option<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config_path()).ok()?).ok()?;
+    Some((v.get("url")?.as_str()?.to_string(), v.get("key")?.as_str()?.to_string(), v.get("workspace")?.as_str().unwrap_or("").to_string()))
+}
+
+/// `rot8 connect`: checks the key with the dashboard, then saves it (readable by this user only).
+async fn connect(url: &str, key: &str) -> anyhow::Result<()> {
+    let base = url.trim_end_matches('/');
+    let res = reqwest::Client::new().get(format!("{base}/api/workspace")).bearer_auth(key).send().await?;
+    anyhow::ensure!(res.status().is_success(), "the dashboard at {base} did not accept this key");
+    let v: serde_json::Value = res.json().await?;
+    let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("workspace").to_string();
+    let p = config_path();
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    std::fs::write(&p, serde_json::to_vec_pretty(&serde_json::json!({"url": base, "key": key, "workspace": name}))?)?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?; }
+    println!("\n  Connected to {name} at {base}.\n  Every scan from this machine now uploads its inventory automatically: algorithms, key sizes,\n  hostnames, file paths and rules. Never keys, never code. Skip one run with --no-upload; stop with rot8 disconnect.\n");
+    Ok(())
+}
+
+/// After a scan: an explicit --upload asks first (unless --yes); a connected machine uploads automatically.
+async fn deliver(r: &Report, upload: Option<String>, key: Option<String>, yes: bool, no_upload: bool) -> anyhow::Result<()> {
+    if no_upload { return Ok(()); }
+    if let Some(u) = upload { return send(r, &u, key.as_deref(), yes).await; }
+    if let Some((url, key, ws)) = connected() {
+        println!("  Uploading to {} (connected workspace; --no-upload to skip)", if ws.is_empty() { url.clone() } else { ws });
+        return send(r, &url, Some(&key), true).await;
+    }
+    println!("  Not uploaded: this machine is not connected to a dashboard (rot8 connect --url ... --key ...).\n");
+    Ok(())
+}
+
 /// Opt-in upload of the inventory. Code snippets are removed first; keys are never in a report.
 async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool) -> anyhow::Result<()> {
     let key = key.ok_or_else(|| anyhow::anyhow!("--upload needs --key (your workspace upload key)"))?;
     let mut r = r.clone();
     for l in r.locks.iter_mut() { if l.id.starts_with("code:") { l.extra = None; } }
-    println!("  Upload to {url}: {} locks and {} endpoints. Algorithms, key sizes, hostnames, file paths and rules. No keys, no code.", r.locks.len(), r.endpoints.len());
     if !yes {
+        println!("  Upload to {url}: {} locks and {} endpoints. Algorithms, key sizes, hostnames, file paths and rules. No keys, no code.", r.locks.len(), r.endpoints.len());
         use std::io::Write;
         print!("  Send it? [y/N] ");
         std::io::stdout().flush().ok();
@@ -210,7 +266,7 @@ async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool) -> anyhow::Re
 async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     match Cli::parse().cmd {
-        Cmd::Check { domain, hosts, ssh, no_ct, limit, data_years, upload, key, yes, out } => {
+        Cmd::Check { domain, hosts, ssh, no_ct, limit, data_years, upload, key, yes, no_upload, out } => {
             let d = discover::clean(&domain);
             anyhow::ensure!(discover::valid_domain(&d), "not a domain: {domain}");
             term::header("check");
@@ -219,9 +275,9 @@ async fn main() -> anyhow::Result<()> {
             let r = build_report(&d, "check", eps, f, vec![run], notes, data_years);
             write_out(&r, &out)?;
             term::summary(&r, &out.display().to_string());
-            if let Some(u) = upload { send(&r, &u, key.as_deref(), yes).await?; }
+            deliver(&r, upload, key, yes, no_upload).await?;
         }
-        Cmd::Scan { domain, repos, images, hosts, ssh, no_ct, limit, data_years, upload, key, yes, out } => {
+        Cmd::Scan { domain, repos, images, hosts, ssh, no_ct, limit, data_years, upload, key, yes, no_upload, out } => {
             term::header("scan");
             let mut eps = vec![];
             let mut engines = vec![];
@@ -254,9 +310,14 @@ async fn main() -> anyhow::Result<()> {
             let r = build_report(&target, "scan", eps, findings, engines, notes, data_years);
             write_out(&r, &out)?;
             term::summary(&r, &out.display().to_string());
-            if let Some(u) = upload { send(&r, &u, key.as_deref(), yes).await?; }
+            deliver(&r, upload, key, yes, no_upload).await?;
         }
         Cmd::Serve { port, bind, data } => server::run(port, &bind, &data).await?,
+        Cmd::Connect { url, key } => connect(&url, &key).await?,
+        Cmd::Disconnect => {
+            let p = config_path();
+            if p.exists() { std::fs::remove_file(&p)?; println!("\n  Disconnected. Scans will no longer upload.\n"); } else { println!("\n  Not connected.\n"); }
+        }
     }
     Ok(())
 }

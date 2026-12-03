@@ -8,9 +8,12 @@
   passive-DNS data, the site's own links and a DNS lookup of common names.
 - **`--ssh`** reads an SSH server's public key-exchange list. It does not log in.
 - **`rot8 scan --repos`** reads files on your machine. Nothing leaves it.
-- There is no telemetry. Dashboard upload (`--upload`) is opt-in, asks before sending, and sends only
-  the inventory (algorithms, key sizes, hostnames, file paths, rules). Code snippets are removed
-  first, and keys are never part of a report.
+- There is no telemetry. Nothing is uploaded until a machine is connected to a dashboard workspace
+  with `rot8 connect` (or a single run uses `--upload`, which asks first). A connected machine uploads
+  each scan's inventory automatically (algorithms, key sizes, hostnames, file paths, rules) and says
+  so; `--no-upload` skips one run and `rot8 disconnect` stops it. Code snippets are removed first,
+  and keys are never part of a report. The upload key is stored in `~/.config/rot8/config.json`,
+  readable only by your user.
 - The dashboard's view links and upload keys are secrets: anyone with a view link can read that
   workspace. Run it on a private network or behind your own sign-in until hosted accounts arrive.
 

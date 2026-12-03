@@ -127,7 +127,9 @@ Identical results collapse into one row, so 30 hosts behind the same CDN read as
 | `rot8 scan --domain <domain> --repos ./code` | Outside view plus repositories |
 | `rot8 scan --images nginx:1.27-alpine` | Container images, through cbomkit-theia (pulls from the registry) |
 | `rot8 serve --port 8088` | The website and the dashboard (`/app`), locally |
-| `rot8 scan ... --upload <url> --key <key>` | Sends the inventory to a dashboard workspace, after asking |
+| `rot8 connect --url <dashboard> --key <key>` | Connects this machine to a workspace: every scan then uploads automatically |
+| `rot8 disconnect` | Stops uploading |
+| `rot8 scan ... --upload <url> --key <key>` | One-off upload to a workspace, after asking |
 | `rot8 serve --bind 0.0.0.0 --data rot8.db` | Runs the website and dashboard for your team |
 
 Options: `--data-years N` (how long the protected data must stay secret; unanswered means 10, the worst
@@ -151,15 +153,17 @@ to `127.0.0.1`, runs at most two checks at a time and caches results for ten min
 
 ## The dashboard
 
-`rot8 serve` also runs the dashboard at `/app`. Create a workspace, copy its upload key, and add
-`--upload` to any scan:
+`rot8 serve` also runs the dashboard at `/app`. Create a workspace, copy its upload key, and connect
+this machine once:
 
 ```bash
-rot8 scan --domain yourcompany.com --repos ./code --upload http://localhost:8088 --key r8k_...
+rot8 connect --url http://localhost:8088 --key r8k_...
+rot8 scan --domain yourcompany.com --repos ./code      # uploads automatically from now on
 ```
 
-The scanner shows what it will send and asks first. Code snippets are removed before upload and keys
-are never part of a report. The dashboard keeps every scan in one SQLite file and shows:
+From then on every scan uploads its inventory automatically and says so in one line. Skip one run with
+`--no-upload`; stop with `rot8 disconnect`. Until a machine is connected, nothing is uploaded. Code
+snippets are removed before upload and keys are never part of a report. The dashboard keeps every scan in one SQLite file and shows:
 
 - **Overview:** readiness and its trend between scans, locks by priority, the locks to rotate now
 - **Locks:** every lock, filterable by priority, with where it was found and the fix
@@ -178,8 +182,9 @@ are never part of a report. The dashboard keeps every scan in one SQLite file an
 - `rot8 check` makes the same connections a browser makes: TLS handshakes on port 443. No data is sent
   and certificates are inspected, not trusted.
 - `rot8 scan` reads files on your machine. Nothing leaves it.
-- No telemetry. Dashboard upload is opt-in, asks before sending, and sends only the inventory
-  (algorithms, key sizes, hostnames, file paths, rules), never keys or code.
+- No telemetry. Nothing is uploaded until you connect a machine to a workspace (`rot8 connect`); after
+  that, each scan uploads only the inventory (algorithms, key sizes, hostnames, file paths, rules),
+  never keys or code, and says so.
 
 See [SECURITY.md](SECURITY.md) for responsible use and how to report a vulnerability.
 

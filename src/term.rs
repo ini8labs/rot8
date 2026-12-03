@@ -41,7 +41,7 @@ pub fn summary(r: &Report, out: &str) {
     }
     println!("\n  {DIM}Report{R}  {out}/rot8-report.html\n  {DIM}CBOM  {R}  {out}/rot8-cbom.json  {DIM}CycloneDX 1.6{R}\n  {DIM}JSON  {R}  {out}/rot8-report.json");
     for n in &r.notes { println!("  {DIM}{n}{R}"); }
-    println!("\n  {DIM}Dashboard upload is off in this build. Nothing left this machine{}.{R}\n", if r.endpoints.is_empty() { "" } else { " except the TLS handshakes" });
+    println!();
 }
 
 fn trunc(s: &str, n: usize) -> String {

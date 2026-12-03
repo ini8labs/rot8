@@ -90,6 +90,7 @@ pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
         .route("/app/w/{view}/scans", get(dash::scan_list))
         .route("/app/w/{view}/upload", get(dash::upload_page))
         .route("/app/w/{view}/cbom", get(dash::cbom))
+        .route("/api/workspace", get(dash::whoami))
         .route("/api/upload", post(dash::upload).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)))
         .with_state(db);
     let router = Router::new()

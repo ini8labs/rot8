@@ -100,7 +100,7 @@ fn count(c: &Counts, p: Prio) -> usize {
 
 fn trend(scores: &[(String, u32)]) -> String {
     if scores.len() < 2 { return "<p class=\"muted\" style=\"font-size:13px;margin:0\">The trend appears after your second scan.</p>".into(); }
-    let (w, h, px, top, bot) = (300.0f32, 96.0f32, 34.0f32, 14.0f32, 22.0f32);
+    let (w, h, px, top, bot) = (300.0f32, 104.0f32, 34.0f32, 26.0f32, 22.0f32);
     let n = scores.len();
     let pts: Vec<(f32, f32)> = scores.iter().enumerate().map(|(i, (_, v))| (px + i as f32 * (w - 2.0 * px) / (n - 1) as f32, top + (1.0 - *v as f32 / 100.0) * (h - top - bot))).collect();
     let path = pts.iter().enumerate().map(|(i, (x, y))| format!("{}{x:.1} {y:.1}", if i == 0 { "M" } else { " L" })).collect::<String>();
@@ -160,6 +160,16 @@ pub async fn upload_page(State(db): State<Db>, Path(view): Path<String>, Query(q
     shell(&ws, "Upload a scan", s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), &body).into_response()
 }
 
+/// GET /api/workspace with the upload key: confirms the key and names the workspace (used by `rot8 connect`).
+pub async fn whoami(State(db): State<Db>, headers: HeaderMap) -> Response {
+    let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("").to_string();
+    let found: Option<(String, String)> = db.lock().unwrap().query_row("SELECT name, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten();
+    match found {
+        Some((name, view)) => Json(serde_json::json!({"name": name, "dashboard": format!("/app/w/{view}")})).into_response(),
+        None => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unknown upload key"}))).into_response(),
+    }
+}
+
 pub async fn upload(State(db): State<Db>, headers: HeaderMap, Json(mut r): Json<Report>) -> Response {
     let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("").to_string();
     let found: Option<(i64, String)> = db.lock().unwrap().query_row("SELECT id, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten();
@@ -182,7 +192,7 @@ pub async fn overview(State(db): State<Db>, Path(view): Path<String>) -> Respons
     let Some((_, at, target, _, r)) = s.first() else { return empty(&ws, "Overview") };
     let c = &r.counts;
     let total: usize = FILL.iter().map(|(p, _, _)| count(c, *p)).sum::<usize>().max(1);
-    let bar = FILL.iter().map(|(p, col, _)| format!("<div style=\"flex:{} 1 0;background:{col}\" title=\"{}\"></div>", count(c, *p), p.label())).collect::<String>();
+    let bar = FILL.iter().filter(|(p, _, _)| count(c, *p) > 0).map(|(p, col, _)| format!("<div style=\"flex:{} 1 0;background:{col}\" title=\"{}\"></div>", count(c, *p), p.label())).collect::<String>();
     let leg = FILL.iter().map(|(p, col, name)| format!("<div><span><i style=\"background:{col}\"></i>{name}</span><b>{}</b></div>", count(c, *p))).collect::<String>();
     let quick = r.locks.iter().filter(|l| l.priority == Prio::Now && (l.fix == "Quick win" || l.fix == "Config change")).count();
     let same_day = s.iter().take(6).all(|x| short_date(&x.1) == short_date(&s[0].1));
@@ -198,8 +208,15 @@ pub async fn overview(State(db): State<Db>, Path(view): Path<String>) -> Respons
 <div class="grid2"><div class="c"><div class="row"><h2>Readiness</h2>{delta}</div><div style="display:flex;align-items:center;gap:28px;margin-top:18px;flex-wrap:wrap">{ring}<div style="flex:1 1 160px;min-width:0">{trend}</div></div></div>
 <div class="c"><div class="row"><h2>{total} locks</h2><span class="muted" style="font-size:13px">{findings} findings, merged</span></div><div class="bar">{bar}</div><div class="leg">{leg}</div>
 <div class="muted" style="font-size:13px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line2)">{sources}</div></div></div>
-<div class="c" style="margin-top:20px"><div class="row"><h2>Rotate now</h2><a href="/app/w/{v}/locks?p=now" style="font-size:13.5px;font-weight:600">See all {now} →</a></div><div style="font-size:13.5px;color:var(--body);margin:4px 0 14px">Ranked by exposure first, then by the size of the fix.</div>{tops}</div>"#,
-        at = esc(at), target = esc(target), v = ws.view, now = c.now, total = total,
+{rotate}"#,
+        at = esc(at), target = esc(target), v = ws.view, total = total,
+        rotate = if c.now > 0 {
+            format!("<div class=\"c\" style=\"margin-top:20px\"><div class=\"row\"><h2>Rotate now</h2><a href=\"/app/w/{v}/locks?p=now\" style=\"font-size:13.5px;font-weight:600\">See all {n} →</a></div><div style=\"font-size:13.5px;color:var(--body);margin:4px 0 14px\">Ranked by exposure first, then by the size of the fix.</div>{tops}</div>", v = ws.view, n = c.now)
+        } else {
+            let other = r.locks.iter().find(|l| l.priority != Prio::Safe);
+            format!("<div class=\"c\" style=\"margin-top:20px\"><div class=\"row\"><h2>Nothing to rotate now</h2><a href=\"/app/w/{v}/locks\" style=\"font-size:13.5px;font-weight:600\">See all locks →</a></div><p style=\"font-size:14px;color:var(--body);margin:8px 0 0\">{}</p></div>",
+                other.map(|l| format!("Next on the list: <b style=\"color:var(--ink)\">{}</b> ({}): {}", esc(&l.title), l.priority.label(), esc(&l.action))).unwrap_or_else(|| "Every lock found is already post-quantum.".into()), v = ws.view)
+        },
         nowline = match c.now { 0 => "Nothing needs rotating now.".to_string(), 1 => "1 lock needs rotating now.".to_string(), n => format!("{n} locks need rotating now.") }, findings = r.findings, ring = ring(r.score), trend = trend(&scores),
         quickline = if quick > 0 { format!("{quick} of them are config changes your team could make this week.") } else { String::new() },
         delta = if delta != 0 { format!("<span class=\"pill {}\">{}{} since first scan</span>", if delta > 0 { "safe" } else { "now" }, if delta > 0 { "+" } else { "" }, delta) } else { String::new() });
