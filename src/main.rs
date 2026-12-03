@@ -1,6 +1,8 @@
 //! rot8: find every RSA and elliptic-curve lock, rank it, and say how to rotate it.
 mod dash;
 mod discover;
+mod live;
+mod progress;
 mod engines;
 mod files;
 mod model;
@@ -133,6 +135,8 @@ async fn probe_all(hosts: &[discover::HostInfo]) -> Vec<Endpoint> {
             e.provider = h.provider.as_ref().map(|p| p.0.clone());
             e.managed = h.provider.as_ref().map(|p| p.1).unwrap_or(false);
             e.found_by = h.found_by.clone();
+            progress::emit(serde_json::json!({"t": "endpoint", "host": e.host, "port": e.port, "protocol": e.protocol, "kx": e.kx, "pq": e.pq,
+                "provider": e.provider, "error": e.error}));
             e
         }));
     }
@@ -145,10 +149,14 @@ async fn probe_all(hosts: &[discover::HostInfo]) -> Vec<Endpoint> {
 /// inside the certificates. Mail (MX) handled by a known provider becomes a vendor finding.
 pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_osint: bool, limit: usize) -> (Vec<Endpoint>, Vec<Finding>, EngineRun, Vec<String>) {
     let t = Instant::now();
+    progress::emit(serde_json::json!({"t": "stage", "id": "discovery", "status": "start", "label": format!("Finding public hostnames for {domain}")}));
     let disc = discover::discover(domain, extra, use_osint).await;
     let mut hosts = disc.hosts.clone();
     let skipped = hosts.len().saturating_sub(limit);
     hosts.truncate(limit);
+    progress::emit(serde_json::json!({"t": "hosts", "count": hosts.len(), "candidates": disc.candidates}));
+    progress::emit(serde_json::json!({"t": "stage", "id": "discovery", "status": "done"}));
+    progress::emit(serde_json::json!({"t": "stage", "id": "endpoints", "status": "start", "label": format!("Handshakes with {} hosts", hosts.len())}));
     let mut eps = probe_all(&hosts).await;
     // second round: names listed inside the certificates we just saw
     let seen: std::collections::BTreeSet<String> = disc.hosts.iter().map(|h| h.name.clone()).collect();
@@ -157,7 +165,12 @@ pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_o
     let more = discover::resolve_more(domain, &sans).await;
     let n_more = more.len();
     eps.extend(probe_all(&more).await);
-    for h in ssh_hosts { eps.push(ssh::probe(h, 22).await); }
+    for h in ssh_hosts {
+        let e = ssh::probe(h, 22).await;
+        progress::emit(serde_json::json!({"t": "endpoint", "host": e.host, "port": 22, "protocol": "SSH", "kx": e.kx, "pq": e.pq, "provider": null, "error": e.error}));
+        eps.push(e);
+    }
+    progress::emit(serde_json::json!({"t": "stage", "id": "endpoints", "status": "done"}));
 
     let mut findings = vec![];
     for m in &disc.mx {
@@ -226,20 +239,39 @@ async fn connect(url: &str, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn engine_event(run: &EngineRun, target: &str, findings: usize) {
+    progress::emit(serde_json::json!({"t": "engine", "name": run.name, "what": run.what, "target": target, "items": run.items, "status": run.status, "findings": findings}));
+}
+
+/// Opens a live view when the results will be uploaded without asking: a connected machine, or --upload --yes.
+async fn go_live(target: &str, mode: &str, upload: &Option<String>, key: &Option<String>, yes: bool, no_upload: bool) -> Option<progress::Live> {
+    if no_upload { return None; }
+    let (url, k) = match (upload, key, connected()) {
+        (Some(u), Some(k), _) if yes => (u.trim_end_matches('/').to_string(), k.clone()),
+        (None, _, Some((u, k, _))) => (u, k),
+        _ => return None,
+    };
+    let live = progress::start(&url, &k, target, mode).await?;
+    println!("  Watch live: {}\n", live.link);
+    Some(live)
+}
+
 /// After a scan: an explicit --upload asks first (unless --yes); a connected machine uploads automatically.
-async fn deliver(r: &Report, upload: Option<String>, key: Option<String>, yes: bool, no_upload: bool) -> anyhow::Result<()> {
+async fn deliver(r: &Report, upload: Option<String>, key: Option<String>, yes: bool, no_upload: bool, live: Option<progress::Live>) -> anyhow::Result<()> {
+    let run = live.as_ref().map(|l| l.run.clone());
+    if let Some(l) = live { l.finish().await; }
     if no_upload { return Ok(()); }
-    if let Some(u) = upload { return send(r, &u, key.as_deref(), yes).await; }
+    if let Some(u) = upload { return send(r, &u, key.as_deref(), yes, run.as_deref()).await; }
     if let Some((url, key, ws)) = connected() {
         println!("  Uploading to {} (connected workspace; --no-upload to skip)", if ws.is_empty() { url.clone() } else { ws });
-        return send(r, &url, Some(&key), true).await;
+        return send(r, &url, Some(&key), true, run.as_deref()).await;
     }
     println!("  Not uploaded: this machine is not connected to a dashboard (rot8 connect --url ... --key ...).\n");
     Ok(())
 }
 
 /// Opt-in upload of the inventory. Code snippets are removed first; keys are never in a report.
-async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool) -> anyhow::Result<()> {
+async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool, run: Option<&str>) -> anyhow::Result<()> {
     let key = key.ok_or_else(|| anyhow::anyhow!("--upload needs --key (your workspace upload key)"))?;
     let mut r = r.clone();
     for l in r.locks.iter_mut() { if l.id.starts_with("code:") { l.extra = None; } }
@@ -253,7 +285,9 @@ async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool) -> anyhow::Re
         if !a.trim().eq_ignore_ascii_case("y") { println!("  Not sent.\n"); return Ok(()); }
     }
     let base = url.trim_end_matches('/');
-    let res = reqwest::Client::new().post(format!("{base}/api/upload")).bearer_auth(key).json(&r).send().await?;
+    let mut req = reqwest::Client::new().post(format!("{base}/api/upload")).bearer_auth(key).json(&r);
+    if let Some(run) = run { req = req.header("x-rot8-run", run); }
+    let res = req.send().await?;
     let v: serde_json::Value = res.json().await.unwrap_or_default();
     match v.get("dashboard").and_then(|d| d.as_str()) {
         Some(d) => println!("  Uploaded. Dashboard: {base}{d}\n"),
@@ -270,12 +304,13 @@ async fn main() -> anyhow::Result<()> {
             let d = discover::clean(&domain);
             anyhow::ensure!(discover::valid_domain(&d), "not a domain: {domain}");
             term::header("check");
+            let live = go_live(&d, "check", &upload, &key, yes, no_upload).await;
             let (eps, f, run, notes) = outside(&d, &hosts, &ssh, !no_ct, limit).await;
             term::engine(&run);
             let r = build_report(&d, "check", eps, f, vec![run], notes, data_years);
             write_out(&r, &out)?;
             term::summary(&r, &out.display().to_string());
-            deliver(&r, upload, key, yes, no_upload).await?;
+            deliver(&r, upload, key, yes, no_upload, live).await?;
         }
         Cmd::Scan { domain, repos, images, hosts, ssh, no_ct, limit, data_years, upload, key, yes, no_upload, out } => {
             term::header("scan");
@@ -283,7 +318,8 @@ async fn main() -> anyhow::Result<()> {
             let mut engines = vec![];
             let mut notes = vec![];
             let mut outside_findings = vec![];
-            let target = domain.clone().map(|d| discover::clean(&d)).unwrap_or_else(|| repos.first().map(|p| p.display().to_string()).unwrap_or_default());
+            let target = domain.clone().map(|d| discover::clean(&d)).unwrap_or_else(|| repos.first().map(|p| p.display().to_string()).or_else(|| images.first().cloned()).unwrap_or_default());
+            let live = go_live(&target, "scan", &upload, &key, yes, no_upload).await;
             if let Some(d) = &domain {
                 let d = discover::clean(d);
                 anyhow::ensure!(discover::valid_domain(&d), "not a domain: {d}");
@@ -292,25 +328,33 @@ async fn main() -> anyhow::Result<()> {
                 eps = e; engines.push(run); notes.extend(n); outside_findings = f;
             }
             let mut findings = outside_findings;
+            if !repos.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "repos", "status": "start", "label": format!("Scanning {} repositories", repos.len())})); }
             for repo in &repos {
                 let t = Instant::now();
                 let (f, nfiles) = files::scan_dir(repo, "Repo");
                 let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32(), note: String::new() };
                 term::engine(&run);
+                engine_event(&run, &repo.display().to_string(), f.len());
                 findings.extend(f); engines.push(run);
                 let (tf, trun) = engines::theia("dir", &repo.display().to_string()).await;
                 term::engine(&trun);
+                engine_event(&trun, &repo.display().to_string(), tf.len());
                 findings.extend(tf); engines.push(trun);
             }
+            if !repos.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "repos", "status": "done"})); }
+            if !images.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "images", "status": "start", "label": format!("Scanning {} container images", images.len())})); }
             for img in &images {
                 let (tf, trun) = engines::theia("image", img).await;
                 term::engine(&trun);
+                engine_event(&trun, img, tf.len());
                 findings.extend(tf); engines.push(trun);
             }
+            if !images.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "images", "status": "done"})); }
+            progress::emit(serde_json::json!({"t": "stage", "id": "rank", "status": "start", "label": "Merging findings and ranking locks"}));
             let r = build_report(&target, "scan", eps, findings, engines, notes, data_years);
             write_out(&r, &out)?;
             term::summary(&r, &out.display().to_string());
-            deliver(&r, upload, key, yes, no_upload).await?;
+            deliver(&r, upload, key, yes, no_upload, live).await?;
         }
         Cmd::Serve { port, bind, data } => server::run(port, &bind, &data).await?,
         Cmd::Connect { url, key } => connect(&url, &key).await?,

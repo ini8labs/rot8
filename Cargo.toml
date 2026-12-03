@@ -29,5 +29,6 @@ sha2 = "0.11.3"
 time = { version = "0.3.55", features = ["formatting"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = "0.26.6"
+tokio-stream = { version = "0.1.19", features = ["sync"] }
 walkdir = "2.5.1"
 x509-parser = "0.18.1"

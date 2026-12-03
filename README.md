@@ -161,10 +161,12 @@ rot8 connect --url http://localhost:8088 --key r8k_...
 rot8 scan --domain yourcompany.com --repos ./code      # uploads automatically from now on
 ```
 
-From then on every scan uploads its inventory automatically and says so in one line. Skip one run with
+From then on every scan streams to the dashboard while it runs (the scanner prints a **Watch live** link:
+hosts, handshakes, repositories and images appear as they finish) and uploads the final report at the end. Skip one run with
 `--no-upload`; stop with `rot8 disconnect`. Until a machine is connected, nothing is uploaded. Code
 snippets are removed before upload and keys are never part of a report. The dashboard keeps every scan in one SQLite file and shows:
 
+- **Live scan:** stages, running counts, each endpoint as its handshake finishes, and an activity feed
 - **Overview:** readiness and its trend between scans, locks by priority, the locks to rotate now
 - **Locks:** every lock, filterable by priority, with where it was found and the fix
 - **One lock:** the rules that fired, every place it was seen, and the inputs to the decision

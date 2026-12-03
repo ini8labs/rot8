@@ -27,13 +27,25 @@ fn token() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }
 
-struct Ws {
-    id: i64,
-    name: String,
-    view: String,
+pub struct Ws {
+    pub id: i64,
+    pub name: String,
+    pub view: String,
 }
 
-fn ws_by_view(db: &Db, view: &str) -> Option<Ws> {
+/// The workspace an upload key belongs to: (id, view token).
+pub fn auth_ws(db: &Db, headers: &HeaderMap) -> Option<(i64, String)> {
+    let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "))?.to_string();
+    db.lock().unwrap().query_row("SELECT id, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten()
+}
+
+/// The dashboard shell for pages outside this module (the live view).
+pub fn page_shell(db: &Db, ws: &Ws, active: &str, body: &str) -> Html<String> {
+    let s = scans(db, ws.id);
+    shell(ws, active, s.first().map(|x| x.4.locks.len()).unwrap_or(0), s.len(), body)
+}
+
+pub fn ws_by_view(db: &Db, view: &str) -> Option<Ws> {
     db.lock().unwrap().query_row("SELECT id, name, view FROM workspaces WHERE view = ?1", params![view], |r| Ok(Ws { id: r.get(0)?, name: r.get(1)?, view: r.get(2)? })).optional().ok().flatten()
 }
 
@@ -170,7 +182,7 @@ pub async fn whoami(State(db): State<Db>, headers: HeaderMap) -> Response {
     }
 }
 
-pub async fn upload(State(db): State<Db>, headers: HeaderMap, Json(mut r): Json<Report>) -> Response {
+pub async fn upload(State(db): State<Db>, State(live): State<crate::live::Live>, headers: HeaderMap, Json(mut r): Json<Report>) -> Response {
     let key = headers.get("authorization").and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("").to_string();
     let found: Option<(i64, String)> = db.lock().unwrap().query_row("SELECT id, view FROM workspaces WHERE upload_key = ?1", params![key], |x| Ok((x.get(0)?, x.get(1)?))).optional().ok().flatten();
     let Some((ws, view)) = found else { return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unknown upload key"}))).into_response() };
@@ -179,6 +191,10 @@ pub async fn upload(State(db): State<Db>, headers: HeaderMap, Json(mut r): Json<
     let json = serde_json::to_string(&r).unwrap_or_default();
     db.lock().unwrap().execute("INSERT INTO scans (ws, at, target, mode, score, now, next, later, vendor, safe, locks, findings, json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![ws, r.when, r.target, r.mode, r.score, c.now as i64, c.next as i64, c.later as i64, c.vendor as i64, c.safe as i64, r.locks.len() as i64, r.findings as i64, json]).ok();
+    if let Some(run) = headers.get("x-rot8-run").and_then(|h| h.to_str().ok()) {
+        crate::live::push(&live, run, serde_json::json!({"t": "done", "score": r.score, "locks": r.locks.len(), "findings": r.findings, "ring": ring(r.score),
+            "counts": {"now": c.now, "next": c.next, "later": c.later, "vendor": c.vendor, "safe": c.safe}, "dashboard": format!("/app/w/{view}")}));
+    }
     Json(serde_json::json!({"ok": true, "dashboard": format!("/app/w/{view}")})).into_response()
 }
 
@@ -186,10 +202,14 @@ fn empty(ws: &Ws, active: &str) -> Response {
     shell(ws, active, 0, 0, &format!(r#"<h1>{}</h1><p class="leadx">No scans yet. Upload your first scan and this page fills in.</p><p><a class="btn dark" href="/app/w/{}/upload">How to upload a scan</a></p>"#, esc(&ws.name), ws.view)).into_response()
 }
 
-pub async fn overview(State(db): State<Db>, Path(view): Path<String>) -> Response {
+pub async fn overview(State(db): State<Db>, State(live): State<crate::live::Live>, Path(view): Path<String>) -> Response {
     let Some(ws) = ws_by_view(&db, &view) else { return (StatusCode::NOT_FOUND, "No such workspace").into_response() };
+    let banner = crate::live::running(&live, ws.id).map(|(id, t)| format!(
+        "<a href=\"/app/w/{view}/live/{id}\" style=\"display:flex;align-items:center;gap:10px;margin:0 0 18px;padding:12px 16px;border-radius:12px;background:#eef4ff;color:#1d4ed8;font-weight:600;font-size:14px\"><span style=\"width:9px;height:9px;border-radius:50%;background:#2563eb\"></span>A scan of {} is running now. Watch it live →</a>", esc(&t))).unwrap_or_default();
     let s = scans(&db, ws.id);
-    let Some((_, at, target, _, r)) = s.first() else { return empty(&ws, "Overview") };
+    let Some((_, at, target, _, r)) = s.first() else {
+        return if banner.is_empty() { empty(&ws, "Overview") } else { shell(&ws, "Overview", 0, 0, &format!("<h1>{}</h1>{banner}<p class=\"leadx\">The first scan is running. Results land here when it finishes.</p>", esc(&ws.name))).into_response() };
+    };
     let c = &r.counts;
     let total: usize = FILL.iter().map(|(p, _, _)| count(c, *p)).sum::<usize>().max(1);
     let bar = FILL.iter().filter(|(p, _, _)| count(c, *p) > 0).map(|(p, col, _)| format!("<div style=\"flex:{} 1 0;background:{col}\" title=\"{}\"></div>", count(c, *p), p.label())).collect::<String>();
@@ -203,13 +223,13 @@ pub async fn overview(State(db): State<Db>, Path(view): Path<String>) -> Respons
         "<div class=\"top\"><div class=\"rk\">{}</div><div><a href=\"/app/w/{v}/lock/{i}\" style=\"font-size:14.5px;font-weight:600;color:var(--ink)\">{}</a><div class=\"mono muted\" style=\"margin-top:5px;font-size:12px\">{} · {}</div></div><div style=\"font-size:13.5px;line-height:1.45;color:var(--body)\">{}</div><div>{}</div></div>",
         l.rank, esc(&l.title), esc(&l.algorithm), esc(&l.places.first().map(|p| p.kind.clone()).unwrap_or_default()), esc(&l.action), fix_tag(&l.fix), v = ws.view)).collect::<String>();
     let sources = r.engines.iter().map(|e| format!("{} {} ", e.items, if e.what == "Outside" { "endpoints" } else { "files" })).collect::<Vec<_>>().join(" · ");
-    let body = format!(r#"<div class="ph"><div><h1>Overview</h1><div class="meta">Last scan {at} · {target}</div></div><div style="display:flex;gap:10px"><a class="btn" href="/app/w/{v}/cbom">Download CBOM</a><a class="btn dark" href="/app/w/{v}/upload">New scan</a></div></div>
+    let body = format!(r#"{banner}<div class="ph"><div><h1>Overview</h1><div class="meta">Last scan {at} · {target}</div></div><div style="display:flex;gap:10px"><a class="btn" href="/app/w/{v}/cbom">Download CBOM</a><a class="btn dark" href="/app/w/{v}/upload">New scan</a></div></div>
 <p class="leadx"><b>{nowline}</b> {quickline}</p>
 <div class="grid2"><div class="c"><div class="row"><h2>Readiness</h2>{delta}</div><div style="display:flex;align-items:center;gap:28px;margin-top:18px;flex-wrap:wrap">{ring}<div style="flex:1 1 160px;min-width:0">{trend}</div></div></div>
 <div class="c"><div class="row"><h2>{total} locks</h2><span class="muted" style="font-size:13px">{findings} findings, merged</span></div><div class="bar">{bar}</div><div class="leg">{leg}</div>
 <div class="muted" style="font-size:13px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line2)">{sources}</div></div></div>
 {rotate}"#,
-        at = esc(at), target = esc(target), v = ws.view, total = total,
+        banner = banner, at = esc(at), target = esc(target), v = ws.view, total = total,
         rotate = if c.now > 0 {
             format!("<div class=\"c\" style=\"margin-top:20px\"><div class=\"row\"><h2>Rotate now</h2><a href=\"/app/w/{v}/locks?p=now\" style=\"font-size:13.5px;font-weight:600\">See all {n} →</a></div><div style=\"font-size:13.5px;color:var(--body);margin:4px 0 14px\">Ranked by exposure first, then by the size of the fix.</div>{tops}</div>", v = ws.view, n = c.now)
         } else {

@@ -80,6 +80,7 @@ pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
     use axum::routing::post;
     let app = App { sem: Arc::new(Semaphore::new(2)), cache: Arc::new(Mutex::new(HashMap::new())) };
     let db = dash::open(data)?;
+    let state = crate::live::DashState { db, live: Arc::new(Mutex::new(HashMap::new())) };
     let dashboard = Router::new()
         .route("/app", get(dash::home))
         .route("/app/new", post(dash::create))
@@ -91,8 +92,12 @@ pub async fn run(port: u16, bind: &str, data: &str) -> anyhow::Result<()> {
         .route("/app/w/{view}/upload", get(dash::upload_page))
         .route("/app/w/{view}/cbom", get(dash::cbom))
         .route("/api/workspace", get(dash::whoami))
+        .route("/api/runs", post(crate::live::create))
+        .route("/api/runs/{id}/events", post(crate::live::events).layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)))
+        .route("/app/w/{view}/live/{id}", get(crate::live::page))
+        .route("/app/w/{view}/live/{id}/events", get(crate::live::stream))
         .route("/api/upload", post(dash::upload).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)))
-        .with_state(db);
+        .with_state(state);
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
         .route("/check", get(check))
