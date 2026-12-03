@@ -9,7 +9,12 @@ pub const ASSUMED_YEARS: f32 = 10.0;
 
 pub fn this_year() -> i32 {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    1970 + (secs / 31_556_952) as i32
+    year_of(secs)
+}
+
+/// The calendar year (UTC) of a Unix time in seconds.
+fn year_of(secs: u64) -> i32 {
+    i64::try_from(secs).ok().and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok()).map_or(1970, |t| t.year())
 }
 
 /// Public endpoints become findings so they can merge with configs that serve the same host.
@@ -19,7 +24,7 @@ pub fn endpoint_findings(eps: &[Endpoint]) -> Vec<Finding> {
         if !e.db.is_empty() {
             return Finding {
                 key: format!("ep:{}:{}", e.host, e.port), title: e.host.clone(), what: format!("{} · port {}", e.db, e.port),
-                algorithm: if e.plaintext { "no TLS".into() } else { e.kx.clone() },
+                algorithm: if e.plaintext { "no TLS".into() } else if e.kx.is_empty() { "unknown".into() } else { e.kx.clone() },
                 place: Place { kind: "Database".into(), path: format!("{}:{}", e.host, e.port), how: format!("{} TLS check", e.db) },
                 internet_facing: false, class: Class::DbEndpoint { kind: e.db.clone(), tls: !e.plaintext, pq: e.pq },
                 extra: e.cert.as_ref().map(|c| format!("Certificate {} · {} · valid to {}", c.key, c.issuer, c.not_after)),
@@ -45,16 +50,24 @@ fn hit(rule: &str, title: &str, detail: String, effect: &str) -> Hit {
 
 /// Merge findings into locks and run the rules on each.
 pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
+    decide_in(this_year(), findings, data_years)
+}
+
+/// `decide` as of the calendar year `now` (the core rule compares it with the planning year).
+fn decide_in(now: i32, findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
     let mut groups: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
     for f in findings { groups.entry(f.key.clone()).or_default().push(f); }
-    let now = this_year();
-    let years = data_years.unwrap_or(ASSUMED_YEARS);
-    let assumed = data_years.is_none();
-    let mosca = |hits: &mut Vec<Hit>| -> bool {
-        let at_risk = now as f32 + years > PLANNING_YEAR as f32;
+    // a usable lifetime: 0 to 1000 years (JSON cannot carry NaN or infinity); NaN counts as not answered
+    let given = data_years.filter(|y| !y.is_nan()).map(|y| y.clamp(0.0, 1000.0));
+    let years = given.unwrap_or(ASSUMED_YEARS);
+    let assumed = given.is_none();
+    // `raised` and `kept` are the levels the lock gets when the data does or does not outlive the planning year
+    let mosca = |hits: &mut Vec<Hit>, raised: Prio, kept: Prio| -> bool {
+        let until = now as f32 + years;
+        let at_risk = until > PLANNING_YEAR as f32;
         hits.push(hit("M1", if at_risk { "Data must stay secret past 2030" } else { "Data expires before 2030" },
-            format!("{} {} years, so until {}", if assumed { "Not answered yet, assuming" } else { "Must stay secret" }, years, now + years as i32),
-            if at_risk { "Raises to: Rotate now" } else { "Keeps: Next" }));
+            format!("{} {} years, so until {}", if assumed { "Not answered yet, assuming" } else { "Must stay secret" }, years, until.ceil() as i32),
+            &if at_risk { format!("Raises to: {}", raised.label()) } else { format!("Keeps: {}", kept.label()) }));
         at_risk
     };
 
@@ -115,9 +128,10 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
                     hits.push(hit("R9", "Hybrid post-quantum key exchange already on", "The server accepted X25519MLKEM768".into(), "Sets: Safe"));
                     (prio, fix, action) = (Prio::Safe, "—".to_string(), "Post-quantum key exchange on".to_string());
                 } else {
-                    let risk = mosca(&mut hits);
+                    let risk = mosca(&mut hits, Prio::Now, Prio::Next);
+                    let port = lead.key.rsplit(':').next().filter(|p| p.parse::<u16>().is_ok()).unwrap_or("443");
                     hits.insert(0, hit(if risk { "R1" } else { "R2" }, "Internet-facing key exchange without post-quantum protection",
-                        format!("{} only, offered to everyone on port 443", lead.algorithm), "Sets: Next"));
+                        format!("{} only, offered to everyone on port {port}", lead.algorithm), "Sets: Next"));
                     prio = if risk { Prio::Now } else { Prio::Next };
                     if *legacy || protocol == "TLS 1.2" {
                         hits.push(hit("R10", "TLS 1.2 or older, or RSA key transport", format!("Negotiated {}", if *legacy { "a legacy handshake" } else { "TLS 1.2" }), "One level up"));
@@ -141,7 +155,7 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
                     hits.push(hit("R9", "Hybrid post-quantum key exchange already on", "mlkem768x25519 or sntrup761x25519 offered".into(), "Sets: Safe"));
                     (prio, fix, action) = (Prio::Safe, "—".into(), "Post-quantum key exchange on".into());
                 } else {
-                    let risk = lead.internet_facing && mosca(&mut hits);
+                    let risk = lead.internet_facing && mosca(&mut hits, Prio::Now, Prio::Next);
                     hits.insert(0, hit(if risk { "R1" } else { "R2" }, "SSH key exchange without post-quantum protection", format!("Offers {}", lead.algorithm), "Sets: Next"));
                     prio = if risk { Prio::Now } else { Prio::Next };
                     (fix, action) = ("Upgrade".into(), "Enable mlkem768x25519-sha256 (OpenSSH 9.9 or later)".into());
@@ -152,7 +166,7 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
                     hits.push(hit("R9", "Hybrid post-quantum key exchange already on", "ssl_ecdh_curve includes X25519MLKEM768".into(), "Sets: Safe"));
                     (prio, fix, action) = (Prio::Safe, "—".into(), "Post-quantum key exchange on".into());
                 } else {
-                    let risk = lead.internet_facing && mosca(&mut hits);
+                    let risk = lead.internet_facing && mosca(&mut hits, Prio::Now, Prio::Next);
                     hits.insert(0, hit(if risk { "R1" } else { "R2" }, "TLS server config without post-quantum key exchange", lead.algorithm.clone(), "Sets: Next"));
                     prio = if risk { Prio::Now } else { Prio::Next };
                     if !*tls13 {
@@ -182,12 +196,12 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
                 (prio, fix, action) = (Prio::Next, "Code change".into(), "Move to a secret store, rotate it, and plan its post-quantum replacement".into());
             }
             Class::CodeEncryption => {
-                let risk = mosca(&mut hits);
+                let risk = mosca(&mut hits, Prio::Next, Prio::Later);
                 hits.insert(0, hit("R5", "RSA or ECC protecting stored data", lead.what.clone(), if risk { "Sets: Next" } else { "Sets: Later" }));
                 (prio, fix, action) = (if risk { Prio::Next } else { Prio::Later }, "Code change".into(), "Move to ML-KEM (hybrid) envelope encryption".into());
             }
             Class::CodeKeyExchange => {
-                let risk = mosca(&mut hits);
+                let risk = mosca(&mut hits, Prio::Next, Prio::Later);
                 hits.insert(0, hit("R5", "Key agreement in application code", lead.what.clone(), if risk { "Sets: Next" } else { "Sets: Later" }));
                 (prio, fix, action) = (if risk { Prio::Next } else { Prio::Later }, "Code change".into(), "Add ML-KEM in hybrid with the current curve".into());
             }
@@ -200,20 +214,23 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
                 (prio, fix, action) = (Prio::Later, "Planned".into(), "Plan ML-DSA, starting with anything that signs long-lived artefacts".into());
             }
         }
-        let extra = fs.iter().find_map(|f| f.extra.clone());
+        let extra = lead.extra.clone().or_else(|| fs.iter().find_map(|f| f.extra.clone()));
         locks.push(Lock {
             id: key, rank: 0, title: lead.title.clone(), what: lead.what.clone(), algorithm: lead.algorithm.clone(), places,
             internet_facing: fs.iter().any(|f| f.internet_facing), data_years: years, assumed, priority: prio, fix, action, hits, extra,
         });
     }
     // rank: priority, then internet-facing, then smallest fix first
-    let fix_order = |f: &str| match f {
-        "Ask vendor" => 7, "Quick win" => 0, "Config change" => 1, "Upgrade" => 2, "Code change" => 3, "Retire" => 4, "Project" => 5, _ => 6 };
     locks.sort_by(|a, b| a.priority.cmp(&b.priority).then(b.internet_facing.cmp(&a.internet_facing))
         .then(fix_order(&a.fix).cmp(&fix_order(&b.fix))).then(a.title.cmp(&b.title)));
     let mut r = 0;
     for l in locks.iter_mut() { if l.priority == Prio::Now { r += 1; l.rank = r; } }
     locks
+}
+
+/// Smaller fixes rank first within a priority; asking a vendor comes last.
+fn fix_order(fix: &str) -> u8 {
+    match fix { "Ask vendor" => 7, "Quick win" => 0, "Config change" => 1, "Upgrade" => 2, "Code change" => 3, "Retire" => 4, "Project" => 5, _ => 6 }
 }
 
 pub fn counts(locks: &[Lock]) -> Counts {
