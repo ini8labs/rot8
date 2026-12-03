@@ -5,6 +5,7 @@ mod live;
 mod progress;
 mod engines;
 mod files;
+mod imageinfo;
 mod model;
 mod report;
 mod rules;
@@ -190,7 +191,7 @@ pub async fn outside(domain: &str, extra: &[String], ssh_hosts: &[String], use_o
         notes.push(format!("Self-hosted mail servers ({}) are listed but not checked yet: SMTP STARTTLS comes in the next version.",
             disc.mx.iter().filter(|m| m.provider.is_none()).map(|m| m.name.clone()).collect::<Vec<_>>().join(", ")));
     }
-    let run = EngineRun { name: "rot8 discovery + TLS probe (rustls + aws-lc-rs)".into(), what: "Outside".into(), status: "ok".into(), items: eps.len(), secs: t.elapsed().as_secs_f32(), note: String::new() };
+    let run = EngineRun { name: "rot8 discovery + TLS probe (rustls + aws-lc-rs)".into(), what: "Outside".into(), status: "ok".into(), items: eps.len(), secs: t.elapsed().as_secs_f32(), note: String::new(), target: domain.into(), ..Default::default() };
     (eps, findings, run, notes)
 }
 
@@ -332,7 +333,7 @@ async fn main() -> anyhow::Result<()> {
             for repo in &repos {
                 let t = Instant::now();
                 let (f, nfiles) = files::scan_dir(repo, "Repo");
-                let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32(), note: String::new() };
+                let run = EngineRun { name: "rot8 file scan (keys, certs, configs, code)".into(), what: "Code".into(), status: "ok".into(), items: nfiles, secs: t.elapsed().as_secs_f32(), note: String::new(), target: repo.display().to_string(), ..Default::default() };
                 term::engine(&run);
                 engine_event(&run, &repo.display().to_string(), f.len());
                 findings.extend(f); engines.push(run);
@@ -344,7 +345,21 @@ async fn main() -> anyhow::Result<()> {
             if !repos.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "repos", "status": "done"})); }
             if !images.is_empty() { progress::emit(serde_json::json!({"t": "stage", "id": "images", "status": "start", "label": format!("Scanning {} container images", images.len())})); }
             for img in &images {
-                let (tf, trun) = engines::theia("image", img).await;
+                let t = Instant::now();
+                let (info, (tf, trun)) = tokio::join!(imageinfo::inspect(img), engines::theia("image", img));
+                let irun = EngineRun { name: "rot8 image check (TLS library)".into(), what: "Image".into(), items: info.tls.len(),
+                    status: match &info.error { Some(e) => format!("failed: {e}"), None => "ok".into() }, secs: t.elapsed().as_secs_f32(),
+                    target: img.clone(), detail: if info.os.is_empty() { info.summary.clone() } else { format!("{} · {}", info.os, info.summary) }, ..Default::default() };
+                term::engine(&irun);
+                if info.error.is_none() { println!("              {}", irun.detail); }
+                engine_event(&irun, img, usize::from(info.capable.is_some()));
+                if let Some(capable) = info.capable {
+                    findings.push(Finding { key: format!("imgtls:{img}"), title: img.clone(), what: "TLS library in the image".into(),
+                        algorithm: if info.lib.is_empty() { "bundled".into() } else { info.lib.clone() },
+                        place: Place { kind: "Image".into(), path: format!("{img} · package database"), how: "rot8 image check".into() },
+                        internet_facing: false, class: Class::ImageTls { capable, summary: info.summary.clone() }, extra: Some(irun.detail.clone()) });
+                }
+                engines.push(irun);
                 term::engine(&trun);
                 engine_event(&trun, img, tf.len());
                 findings.extend(tf); engines.push(trun);

@@ -64,6 +64,15 @@ pub fn decide(findings: Vec<Finding>, data_years: Option<f32>) -> Vec<Lock> {
                 hits.push(hit("R8", "Run by a platform: you cannot set its TLS key exchange", format!("Served by {p}"), "Sets: Vendor"));
                 (prio, fix, action) = (Prio::Vendor, "Ask vendor".into(), format!("Ask {p} when it will offer hybrid post-quantum key exchange"));
             }
+            Class::ImageTls { capable, summary } => {
+                if *capable {
+                    hits.push(hit("R9", "The image's TLS library can offer hybrid post-quantum key exchange", summary.clone(), "Sets: Safe"));
+                    (prio, fix, action) = (Prio::Safe, "—".into(), "Turn on X25519MLKEM768 in the server config if it is not on".into());
+                } else {
+                    hits.push(hit("R11", "The image's TLS library cannot offer hybrid post-quantum key exchange", summary.clone(), "Sets: Next"));
+                    (prio, fix, action) = (Prio::Next, "Upgrade".into(), "Move to a base image with OpenSSL 3.5 or later (or a runtime that bundles it)".into());
+                }
+            }
             Class::VendorService { provider } => {
                 hits.push(hit("R8", "Service run by a vendor", format!("{} is handled by {provider}", lead.what), "Sets: Vendor"));
                 (prio, fix, action) = (Prio::Vendor, "Ask vendor".into(), format!("Ask {provider} for its post-quantum plan for this service"));

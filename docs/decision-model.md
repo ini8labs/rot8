@@ -24,6 +24,7 @@ worst case, and marks the result as assumed.
 | R8 | Run by a platform or vendor (SaaS, managed hosting, hosted email) | Vendor · ask them |
 | R9 | Hybrid post-quantum key exchange already on, or a post-quantum certificate | Safe |
 | R10 | TLS 1.2 or older, or RSA key transport | One level up · upgrade |
+| R11 | A container image's TLS library cannot offer hybrid post-quantum key exchange (OpenSSL older than 3.5, or Node 17-20's bundled OpenSSL 3.0) | Next · upgrade the base image |
 | M1 | Records the data lifetime used for the core rule | Raises or keeps |
 | F2 | The fix is a config change Rot8 found in your repository | Quick win |
 | S1 | A private key is committed to a repository | Next |

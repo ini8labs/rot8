@@ -27,7 +27,7 @@ pub fn find(bin: &str) -> Option<PathBuf> {
 pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
     let t = Instant::now();
     let what = if kind == "image" { "Image" } else { "Code" };
-    let mut run = EngineRun { name: "cbomkit-theia".into(), what: what.into(), status: "ok".into(), items: 0, secs: 0.0, note: String::new() };
+    let mut run = EngineRun { name: "cbomkit-theia".into(), what: what.into(), status: "ok".into(), items: 0, secs: 0.0, note: String::new(), target: target.into(), ..Default::default() };
     let Some(bin) = find("cbomkit-theia") else {
         run.status = "not installed (go install github.com/cbomkit/cbomkit-theia@latest)".into();
         return (vec![], run);
@@ -42,6 +42,10 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
     };
     let comps = bom.get("components").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     run.items = comps.len();
+    if kind == "image" && comps.is_empty() {
+        run.status = "found nothing: the image was not read (check the name, platform or registry access)".into();
+        return (vec![], run);
+    }
     let by_ref: HashMap<String, &serde_json::Value> = comps.iter().filter_map(|c| Some((c.get("bom-ref")?.as_str()?.to_string(), c))).collect();
     let loc = |c: &serde_json::Value| c.pointer("/evidence/occurrences/0/location").and_then(|l| l.as_str()).unwrap_or("").to_string();
     let place = |c: &serde_json::Value| {
@@ -93,6 +97,7 @@ pub async fn theia(kind: &str, target: &str) -> (Vec<Finding>, EngineRun) {
             _ => {}
         }
     }
+    run.left_out = skipped.len();
     if !skipped.is_empty() {
         run.note = format!("{} public root CAs from the operating system's trust store were left out of {target}: the OS vendor updates them.", skipped.len());
     }

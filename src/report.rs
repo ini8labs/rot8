@@ -76,6 +76,35 @@ details summary{cursor:pointer;color:var(--blue);font-weight:600;font-size:13px;
 .foot{padding:28px 0 56px;font-size:13px;color:var(--muted);display:flex;gap:12px;align-items:center}
 "#;
 
+/// One row per target (domain, repository, image): what ran on it, what it concluded, and its locks.
+pub fn scanned_table(r: &Report) -> String {
+    let mut order: Vec<String> = vec![];
+    for e in &r.engines { if !order.contains(&e.target) { order.push(e.target.clone()); } }
+    let mut rows = String::new();
+    for t in order {
+        let runs: Vec<&EngineRun> = r.engines.iter().filter(|e| e.target == t).collect();
+        let kind = runs.first().map(|e| e.what.as_str()).unwrap_or("");
+        let base = t.trim_end_matches('/').rsplit('/').next().unwrap_or(&t).to_string();
+        let locks = r.locks.iter().filter(|l| l.priority != Prio::Safe && l.places.iter().any(|p| match kind {
+            "Outside" => p.kind == "Outside",
+            "Image" => p.path.starts_with(&format!("{t} ·")),
+            _ => p.path.starts_with(&format!("{base}/")) || p.path.starts_with(&format!("{base}:")),
+        })).count();
+        let what = runs.iter().map(|e| {
+            let unit = if e.what == "Outside" { "endpoints" } else if e.name == "cbomkit-theia" { "crypto assets" } else if e.name.starts_with("rot8 image") { "TLS packages" } else { "files" };
+            let state = if e.status == "ok" { String::new() } else { format!(" <span class=\"pill now\">{}</span>", esc(&e.status)) };
+            format!("<div style=\"margin-bottom:4px\"><b style=\"color:var(--ink)\">{}</b> · {} {unit}{}{state}</div>", esc(&e.name), e.items,
+                if e.left_out > 0 { format!(" · {} public root CAs left out", e.left_out) } else { String::new() })
+        }).collect::<String>();
+        let detail = runs.iter().filter(|e| !e.detail.is_empty()).map(|e| format!("<div>{}</div>", esc(&e.detail))).collect::<String>();
+        let label = match kind { "Outside" => "Domain", "Image" => "Image", _ => "Repository" };
+        let lockcell = if locks == 0 { "<span class=\"muted\">none</span>".to_string() } else { format!("<b style=\"color:var(--ink)\">{locks}</b>") };
+        write!(rows, "<tr><td class=\"name\"><b class=\"mono\" style=\"font-size:13px\">{}</b><span>{label}</span></td><td style=\"font-size:13px\">{what}</td><td style=\"font-size:13px;max-width:380px\">{detail}</td><td>{lockcell}</td></tr>", esc(&t)).ok();
+    }
+    format!(r#"<section class="card"><div class="head"><h2>What was scanned</h2><p>Every domain, repository and image, what ran on it and what it found. Locks counts exclude safe ones.</p></div>
+<div class="scroll"><table><thead><tr><th>Target</th><th>Engines</th><th>Finding</th><th>Locks</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#)
+}
+
 pub fn html(r: &Report, web: bool) -> String {
     let mut s = String::new();
     let c = &r.counts;
@@ -175,9 +204,9 @@ pub fn html(r: &Report, web: bool) -> String {
 <div class="scroll"><table><thead><tr><th>Priority</th><th>Lock</th><th>Algorithm</th><th>Found in</th><th>Fix</th></tr></thead><tbody>{rows}</tbody></table></div></section>"#).ok();
     }
 
-    let eng = r.engines.iter().map(|e| format!("<div><b>{}</b> · {} · {} · {} items · {:.1}s</div>", esc(&e.name), esc(&e.what), esc(&e.status), e.items, e.secs)).collect::<String>();
-    let notes = r.notes.iter().map(|n| format!("<div>{}</div>", esc(n))).collect::<String>();
-    write!(s, r#"<section class="card"><div class="head"><h2>How this was checked</h2></div><div class="engines">{eng}</div><div class="note"><span aria-hidden="true">ⓘ</span><div>{notes}</div></div></section>"#).ok();
+    s.push_str(&scanned_table(r));
+    let notes = r.notes.iter().filter(|n| !n.contains("left out of")).map(|n| format!("<div>{}</div>", esc(n))).collect::<String>();
+    write!(s, r#"<section class="card"><div class="head"><h2>Assumptions</h2></div><div class="note" style="border-top:0;border-radius:0 0 20px 20px"><span aria-hidden="true">ⓘ</span><div>{notes}</div></div></section>"#).ok();
     if web && r.mode == "check" {
         write!(s, r#"<section class="cta"><div><h3>This is the outside view. Most locks are inside.</h3><p>Run the open-source scanner on your network. It checks code, configs and internal endpoints, and sends nothing unless you say yes.</p></div>
 <div class="cmd">$ rot8 scan --domain {d} --repos ./code</div></section>"#, d = esc(&r.target)).ok();

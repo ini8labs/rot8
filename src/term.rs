@@ -15,8 +15,8 @@ pub fn header(mode: &str) {
 }
 
 pub fn engine(e: &EngineRun) {
-    let ok = if e.status == "ok" { format!("{GRN}✓{R}") } else { format!("{AMB}–{R}") };
-    println!("  {ok} {B}{:<9}{R} {:<30} {:<18} {DIM}{}{R}", e.what, e.name, format!("{} {}", e.items, if e.what == "Outside" { "endpoints" } else if e.name == "cbomkit-theia" { "assets" } else { "files" }),
+    let ok = if e.status == "ok" { format!("{GRN}✓{R}") } else { format!("{AMB}!{R}") };
+    println!("  {ok} {B}{:<9}{R} {:<30} {:<18} {DIM}{}{R}", e.what, e.name, format!("{} {}", e.items, if e.what == "Outside" { "endpoints" } else if e.name == "cbomkit-theia" { "assets" } else if e.name.starts_with("rot8 image") { "TLS packages" } else { "files" }),
              if e.status == "ok" { format!("{:.1}s", e.secs) } else { e.status.clone() });
 }
 

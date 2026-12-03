@@ -103,6 +103,7 @@ pub struct Finding {
 pub enum Class {
     TlsEndpoint { protocol: String, pq: bool, legacy: bool, managed: Option<String> },
     VendorService { provider: String },
+    ImageTls { capable: bool, summary: String },
     SshEndpoint { pq: bool },
     TlsConfig { pq: bool, tls13: bool, line: Option<String> },
     SshConfig { pq: bool },
@@ -141,7 +142,7 @@ pub struct Counts {
     pub safe: usize,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct EngineRun {
     pub name: String,
     pub what: String,
@@ -150,6 +151,15 @@ pub struct EngineRun {
     pub secs: f32,
     #[serde(default)]
     pub note: String,
+    /// What this run looked at: a domain, a repository path or an image name
+    #[serde(default)]
+    pub target: String,
+    /// Public root CAs left out of this target
+    #[serde(default)]
+    pub left_out: usize,
+    /// One line of what the run concluded (for images: the TLS library verdict)
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

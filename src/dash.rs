@@ -228,8 +228,8 @@ pub async fn overview(State(db): State<Db>, State(live): State<crate::live::Live
 <div class="grid2"><div class="c"><div class="row"><h2>Readiness</h2>{delta}</div><div style="display:flex;align-items:center;gap:28px;margin-top:18px;flex-wrap:wrap">{ring}<div style="flex:1 1 160px;min-width:0">{trend}</div></div></div>
 <div class="c"><div class="row"><h2>{total} locks</h2><span class="muted" style="font-size:13px">{findings} findings, merged</span></div><div class="bar">{bar}</div><div class="leg">{leg}</div>
 <div class="muted" style="font-size:13px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line2)">{sources}</div></div></div>
-{rotate}"#,
-        banner = banner, at = esc(at), target = esc(target), v = ws.view, total = total,
+{rotate}{scanned}"#,
+        banner = banner, scanned = crate::report::scanned_table(r), at = esc(at), target = esc(target), v = ws.view, total = total,
         rotate = if c.now > 0 {
             format!("<div class=\"c\" style=\"margin-top:20px\"><div class=\"row\"><h2>Rotate now</h2><a href=\"/app/w/{v}/locks?p=now\" style=\"font-size:13.5px;font-weight:600\">See all {n} →</a></div><div style=\"font-size:13.5px;color:var(--body);margin:4px 0 14px\">Ranked by exposure first, then by the size of the fix.</div>{tops}</div>", v = ws.view, n = c.now)
         } else {
@@ -302,7 +302,8 @@ pub async fn rules(State(db): State<Db>, Path(view): Path<String>) -> Response {
         ("R5", "RSA or ECC protecting stored data, or key agreement in code", "Next"),
         ("R6", "RSA or ECC signatures in code", "Later"), ("R7", "Short-lived tokens or certificate signatures on RSA or ECC", "Later"),
         ("R8", "Run by a platform or vendor you cannot configure", "Vendor · ask them"), ("R9", "Hybrid post-quantum key exchange already on", "Safe"),
-        ("R10", "TLS 1.2 or older, or RSA key transport", "One level up · upgrade"), ("M1", "Records how long the data must stay secret", "Raises or keeps"),
+        ("R10", "TLS 1.2 or older, or RSA key transport", "One level up · upgrade"),
+        ("R11", "An image's TLS library cannot offer hybrid post-quantum key exchange (OpenSSL older than 3.5)", "Next · upgrade the base image"), ("M1", "Records how long the data must stay secret", "Raises or keeps"),
         ("F2", "The fix is a config change found in your repository", "Quick win"), ("S1", "A private key is committed to a repository", "Next")]
         .iter().map(|(id, when, then)| format!("<tr><td><span class=\"mono\" style=\"color:#1d4ed8;font-weight:600\">{id}</span></td><td style=\"font-size:14px;color:var(--text)\">{when}</td><td>{then}</td><td><b style=\"color:var(--ink)\">{}</b></td></tr>", fired(id))).collect::<String>();
     let body = format!(r#"<div class="ph"><div><h1>Decision model</h1><div class="meta">Rules 0.1 · deterministic · the same scan always gives the same answer</div></div></div>
