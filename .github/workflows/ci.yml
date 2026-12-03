@@ -4,18 +4,159 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  lint:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # no rustfmt check: the code base is not rustfmt-formatted
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
   test:
+    name: Test (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # unit tests, the in-memory web app, and tests/e2e (the real binary, loopback TLS servers, rot8 serve)
+      - run: cargo test --locked --all-targets
+
+  e2e:
+    name: End to end (release binary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
-      - run: cargo test --release --locked
-      - name: Scan the example repository
-        run: ./target/release/rot8 scan --repos examples/demo-repo --out rot8-out
+      - name: Scan, serve, upload and read back
+        run: sh scripts/ci/e2e.sh
+        env:
+          ROT8_BIN: target/release/rot8
+          E2E_OUT: ${{ runner.temp }}/rot8-e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rot8-e2e
+          path: |
+            ${{ runner.temp }}/rot8-e2e
+            !${{ runner.temp }}/rot8-e2e/home
+            !${{ runner.temp }}/rot8-e2e/cookies.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # fails on any known vulnerability in Cargo.lock (RustSec advisory database)
+      - run: cargo audit
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ShellCheck if the runner lacks it
+        run: command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
+      - run: shellcheck --version && shellcheck scripts/install.sh scripts/ci/*.sh
+
+  docker:
+    name: Container image (build only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: rot8:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: The image runs
+        run: docker run --rm rot8:ci --version
+      - name: The image scans a mounted repository
+        run: |
+          out="$RUNNER_TEMP/docker-out"
+          mkdir -p "$out" && chmod 0777 "$out"   # the image runs as uid 10001
+          docker run --rm -v "$PWD/examples/demo-repo:/scan:ro" -v "$out:/out" rot8:ci scan --repos /scan --out /out --no-upload
+          jq -e '.mode == "scan" and .target == "/scan" and (.locks | length) > 0' "$out/rot8-report.json"
+          jq -e '.bomFormat == "CycloneDX"' "$out/rot8-cbom.json"
+          test -s "$out/rot8-report.html"
+
+  kubernetes:
+    name: Kubernetes manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KUBECONFORM_VERSION: v0.6.7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kubeconform
+        run: |
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP" kubeconform
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: kubeconform -strict -summary deploy/kubernetes/rot8.yaml
+
+  coverage:
+    name: Coverage (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # a report, not a gate
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Measure line coverage
+        run: cargo llvm-cov --locked --all-targets --summary-only | tee coverage.txt
+      - name: Write the job summary
+        if: always()
+        run: |
+          {
+            echo "## Test coverage"
+            echo
+            echo '```'
+            cat coverage.txt 2>/dev/null || echo "no coverage report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

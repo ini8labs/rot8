@@ -22,17 +22,17 @@ mod testkit;
 
 use clap::{Parser, Subcommand};
 use model::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(name = "rot8", version, about = "Post-quantum readiness: find every RSA and elliptic-curve lock, then rotate it. By INI8 Labs.")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 enum Cmd {
     /// Outside view: TLS (and optional SSH) handshakes against a domain's public endpoints
     Check {
@@ -240,31 +240,89 @@ fn write_out(r: &Report, out: &PathBuf) -> anyhow::Result<()> {
 }
 
 fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+    config_path_from(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))
+}
+
+/// $XDG_CONFIG_HOME/rot8/config.json, else $HOME/.config/rot8/config.json. As the XDG spec says, an
+/// empty or relative XDG_CONFIG_HOME is ignored (it would put the upload key in the working directory).
+fn config_path_from(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
+    let base = xdg.map(PathBuf::from).filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(home.unwrap_or_default()).join(".config"));
     base.join("rot8").join("config.json")
 }
 
 fn connected() -> Option<(String, String, String)> {
-    // containers, Kubernetes and CI: ROT8_URL + ROT8_KEY (set by whoever runs the agent)
-    if let (Ok(u), Ok(k)) = (std::env::var("ROT8_URL"), std::env::var("ROT8_KEY"))
+    connected_from(std::env::var("ROT8_URL").ok(), std::env::var("ROT8_KEY").ok(), &config_path())
+}
+
+/// The workspace this machine uploads to: (url, key, workspace name). ROT8_URL + ROT8_KEY win (containers,
+/// Kubernetes and CI, set by whoever runs the agent); otherwise the file `rot8 connect` / `rot8 login` saved.
+fn connected_from(env_url: Option<String>, env_key: Option<String>, cfg: &Path) -> Option<(String, String, String)> {
+    if let (Some(u), Some(k)) = (env_url, env_key)
         && !u.is_empty() && !k.is_empty() { return Some((u.trim_end_matches('/').to_string(), k, String::new())); }
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config_path()).ok()?).ok()?;
-    Some((v.get("url")?.as_str()?.to_string(), v.get("key")?.as_str()?.to_string(), v.get("workspace")?.as_str().unwrap_or("").to_string()))
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cfg).ok()?).ok()?;
+    let (url, key) = (v.get("url")?.as_str()?, v.get("key")?.as_str()?);
+    if url.is_empty() || key.is_empty() { return None; }
+    Some((url.trim_end_matches('/').to_string(), key.to_string(), v.get("workspace").and_then(|w| w.as_str()).unwrap_or("").to_string()))
 }
 
 fn save_config(base: &str, key: &str, name: &str) -> anyhow::Result<()> {
-    let p = config_path();
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    std::fs::write(&p, serde_json::to_vec_pretty(&serde_json::json!({"url": base, "key": key, "workspace": name}))?)?;
+    save_config_to(&config_path(), base, key, name)
+}
+
+/// Writes the connection file, readable by this user only. On Unix the file is created 0600, so the key
+/// is never readable by others, not even for a moment.
+fn save_config_to(p: &Path, base: &str, key: &str, name: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = p.parent() { std::fs::create_dir_all(dir)?; }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?; }
+    { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+    let mut f = o.open(p)?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; f.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
+    f.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"url": base, "key": key, "workspace": name}))?)?;
     Ok(())
+}
+
+/// `rot8 disconnect`: forgets the saved workspace. Ok(false) when there was nothing to forget.
+fn disconnect_at(p: &Path) -> anyhow::Result<bool> {
+    if !p.exists() { return Ok(false); }
+    std::fs::remove_file(p)?;
+    Ok(true)
+}
+
+/// The dashboard `rot8 login` talks to: --url, else $ROT8_URL, else https://rot8.io (no trailing slash).
+fn login_base(flag: Option<String>, env: Option<String>) -> String {
+    flag.filter(|u| !u.is_empty()).or_else(|| env.filter(|u| !u.is_empty())).unwrap_or_else(|| "https://rot8.io".into()).trim_end_matches('/').to_string()
+}
+
+/// One answer of the dashboard while `rot8 login` waits for the browser.
+#[derive(Debug, PartialEq)]
+enum Poll {
+    Approved { key: String, workspace: String },
+    Denied,
+    Expired,
+    Pending,
+}
+
+fn poll_status(p: &serde_json::Value) -> anyhow::Result<Poll> {
+    Ok(match p["status"].as_str().unwrap_or("") {
+        "approved" => {
+            let key = p["key"].as_str().unwrap_or("");
+            anyhow::ensure!(!key.is_empty(), "the dashboard approved the login but sent no key; run rot8 login again");
+            Poll::Approved { key: key.to_string(), workspace: p["workspace"].as_str().unwrap_or("your workspace").to_string() }
+        }
+        "denied" => Poll::Denied,
+        "expired" => Poll::Expired,
+        _ => Poll::Pending,
+    })
 }
 
 /// `rot8 login`: device flow. The dashboard shows the same code; the user confirms it there.
 async fn login(url: Option<String>) -> anyhow::Result<()> {
-    let base = url.or_else(|| std::env::var("ROT8_URL").ok()).unwrap_or_else(|| "https://rot8.io".into()).trim_end_matches('/').to_string();
+    let base = login_base(url, std::env::var("ROT8_URL").ok());
     let host = std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let c = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
     let v: serde_json::Value = c.post(format!("{base}/api/device/start")).json(&serde_json::json!({"name": host})).send().await
@@ -278,16 +336,15 @@ async fn login(url: Option<String>) -> anyhow::Result<()> {
     for _ in 0..(900 / interval) {
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         let p: serde_json::Value = match c.post(format!("{base}/api/device/poll")).json(&serde_json::json!({"device_code": code})).send().await { Ok(r) => r.json().await.unwrap_or_default(), Err(_) => continue };
-        match p["status"].as_str().unwrap_or("") {
-            "approved" => {
-                let (key, ws) = (p["key"].as_str().unwrap_or(""), p["workspace"].as_str().unwrap_or("your workspace"));
-                save_config(&base, key, ws)?;
+        match poll_status(&p)? {
+            Poll::Approved { key, workspace: ws } => {
+                save_config(&base, &key, &ws)?;
                 println!("  Connected to {ws}. Every scan from this machine now streams to {base}.\n  Try: rot8 scan --domain yourcompany.com --repos .\n");
                 return Ok(());
             }
-            "denied" => anyhow::bail!("the login was refused in the browser"),
-            "expired" => anyhow::bail!("the code expired; run rot8 login again"),
-            _ => {}
+            Poll::Denied => anyhow::bail!("the login was refused in the browser"),
+            Poll::Expired => anyhow::bail!("the code expired; run rot8 login again"),
+            Poll::Pending => {}
         }
     }
     anyhow::bail!("timed out waiting for the browser")
@@ -295,30 +352,60 @@ async fn login(url: Option<String>) -> anyhow::Result<()> {
 
 /// `rot8 connect`: checks the key with the dashboard, then saves it (readable by this user only).
 async fn connect(url: &str, key: &str) -> anyhow::Result<()> {
+    let (name, base) = connect_to(url, key, &config_path()).await?;
+    println!("\n  Connected to {name} at {base}.\n  Every scan from this machine now uploads its inventory automatically: algorithms, key sizes,\n  hostnames, file paths and rules. Never keys, never code. Skip one run with --no-upload; stop with rot8 disconnect.\n");
+    Ok(())
+}
+
+/// Checks `key` with the dashboard at `url` and saves the connection to `cfg`: (workspace name, base url).
+async fn connect_to(url: &str, key: &str, cfg: &Path) -> anyhow::Result<(String, String)> {
     let base = url.trim_end_matches('/');
     let res = reqwest::Client::new().get(format!("{base}/api/workspace")).bearer_auth(key).send().await?;
     anyhow::ensure!(res.status().is_success(), "the dashboard at {base} did not accept this key");
     let v: serde_json::Value = res.json().await?;
     let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("workspace").to_string();
-    let p = config_path();
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    std::fs::write(&p, serde_json::to_vec_pretty(&serde_json::json!({"url": base, "key": key, "workspace": name}))?)?;
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?; }
-    println!("\n  Connected to {name} at {base}.\n  Every scan from this machine now uploads its inventory automatically: algorithms, key sizes,\n  hostnames, file paths and rules. Never keys, never code. Skip one run with --no-upload; stop with rot8 disconnect.\n");
-    Ok(())
+    save_config_to(cfg, base, key, &name)?;
+    Ok((name, base.to_string()))
 }
 
-/// The repository's origin, without any credentials: "github.com/org/repo". Empty if none.
-fn git_remote(repo: &std::path::Path) -> String {
+/// The repository's origin, without any credentials: "Hosted at github.com/org/repo". Empty if none.
+fn git_remote(repo: &Path) -> String {
     let Ok(cfg) = std::fs::read_to_string(repo.join(".git").join("config")) else { return String::new() };
-    let url = cfg.lines().map(str::trim).find_map(|l| l.strip_prefix("url = ")).unwrap_or("").to_string();
-    let url = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("ssh://");
-    let url = url.rsplit_once('@').map(|(_, h)| h).unwrap_or(url).replacen(':', "/", 1).trim_end_matches(".git").to_string();
+    let url = remote_label(&origin_url(&cfg).unwrap_or_default());
     if url.is_empty() { String::new() } else { format!("Hosted at {url}") }
 }
 
-/// postgres://host:5432, postgresql://, mysql://, mariadb://, redis://, rediss://, mongodb://  → (host, label, port, kind)
+/// The url of [remote "origin"] in a git config, else of the first remote. Submodule urls are not remotes.
+fn origin_url(cfg: &str) -> Option<String> {
+    let (mut section, mut first) = ("", None);
+    for l in cfg.lines().map(str::trim) {
+        if l.starts_with('[') { section = l; continue; }
+        let Some(u) = l.strip_prefix("url").map(str::trim_start).and_then(|r| r.strip_prefix('=')).map(str::trim) else { continue };
+        if section == "[remote \"origin\"]" { return Some(u.to_string()); }
+        if first.is_none() && section.starts_with("[remote ") { first = Some(u.to_string()); }
+    }
+    first
+}
+
+/// "github.com/org/repo" for a remote url: no scheme, no credentials, no port.
+/// URL form (https://, ssh://, git://) and scp form (git@host:org/repo) both work.
+fn remote_label(url: &str) -> String {
+    let url = url.trim();
+    let (has_scheme, rest) = match url.split_once("://") { Some((_, r)) => (true, r), None => (false, url) };
+    // everything up to the last '@' is user and password: never kept
+    let rest = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+    let out = if has_scheme {
+        let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, String::new()));
+        let host = match host.rsplit_once(':') { Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h, _ => host };
+        format!("{host}{path}")
+    } else {
+        rest.replacen(':', "/", 1)
+    };
+    out.trim_end_matches('/').trim_end_matches(".git").to_string()
+}
+
+/// postgres://host:5432, postgresql://, mysql://, mariadb://, redis://, rediss://, mongodb://  → (host, label, port, kind).
+/// Credentials are dropped. An IPv6 address is written in brackets (postgres://[fd00::5]:5432) and comes back without them.
 fn parse_db(u: &str) -> Option<(String, String, u16, &'static str)> {
     let (scheme, rest) = u.split_once("://")?;
     let (kind, default_port) = match scheme.to_lowercase().as_str() {
@@ -326,9 +413,43 @@ fn parse_db(u: &str) -> Option<(String, String, u16, &'static str)> {
         "redis" | "rediss" => ("Redis", 6379), "mongodb" => ("MongoDB", 27017), _ => return None,
     };
     let hostport = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest).split(['/', '?']).next()?;
-    let (host, port) = match hostport.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse().ok()?), None => (hostport.to_string(), default_port) };
-    if host.is_empty() { return None; }
-    Some((host.clone(), format!("{scheme}://{host}:{port}"), port, kind))
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(v6) => {
+            let (h, after) = v6.split_once(']')?;
+            (h.to_string(), if after.is_empty() { default_port } else { after.strip_prefix(':')?.parse().ok()? })
+        }
+        None => match hostport.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse().ok()?), None => (hostport.to_string(), default_port) },
+    };
+    if host.is_empty() || host.contains(['[', ']']) || host.chars().any(|c| c.is_whitespace() || c.is_control()) { return None; }
+    let shown = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    Some((host, format!("{scheme}://{shown}:{port}"), port, kind))
+}
+
+/// How a database asks for TLS before the handshake.
+fn prelude_for(kind: &str) -> tls::Prelude {
+    match kind { "PostgreSQL" => tls::Prelude::Postgres, "MySQL" => tls::Prelude::Mysql, _ => tls::Prelude::None }
+}
+
+const MAX_IMAGES: usize = 40;
+
+/// Adds the images the repositories reference: database images, or every image with `all`. Then keeps
+/// at most MAX_IMAGES. Each addition and the cut are explained in `notes`.
+fn add_repo_images(images: &mut Vec<String>, notes: &mut Vec<String>, repos: &[PathBuf], all: bool) {
+    for repo in repos {
+        for i in files::referenced_images(repo) {
+            if (all || files::db_kind_of_image(&i).is_some()) && !images.contains(&i) {
+                notes.push(format!("{i} is referenced in {}{}; scanned as an image.", repo.display(), files::db_kind_of_image(&i).map(|k| format!(" ({k} database)")).unwrap_or_default()));
+                images.push(i);
+            }
+        }
+    }
+    if images.len() > MAX_IMAGES { notes.push(format!("{} images found; the first {MAX_IMAGES} were scanned.", images.len())); images.truncate(MAX_IMAGES); }
+}
+
+/// What a scan is called: the domain, else the cluster, else the first repository, image or database.
+fn scan_target(domain: Option<&str>, kubernetes: bool, repos: &[PathBuf], images: &[String], dbs: &[(String, String, u16, &'static str)]) -> String {
+    domain.map(discover::clean).unwrap_or_else(|| if kubernetes { "Kubernetes cluster".into() } else {
+        repos.first().map(|p| p.display().to_string()).or_else(|| images.first().cloned()).or_else(|| dbs.first().map(|d| d.0.clone())).unwrap_or_default() })
 }
 
 fn run_files(engines: &[EngineRun]) -> usize {
@@ -339,14 +460,20 @@ fn engine_event(run: &EngineRun, target: &str, findings: usize) {
     progress::emit(serde_json::json!({"t": "engine", "name": run.name, "what": run.what, "target": target, "items": run.items, "status": run.status, "findings": findings}));
 }
 
+/// Where a live view streams to, if anywhere: (dashboard url, key). Only when the results will be uploaded
+/// without asking: --upload with --key and --yes, or (with no --upload at all) a connected machine.
+fn live_target(upload: &Option<String>, key: &Option<String>, yes: bool, no_upload: bool, connected: impl FnOnce() -> Option<(String, String, String)>) -> Option<(String, String)> {
+    if no_upload { return None; }
+    match (upload, key) {
+        (Some(u), Some(k)) if yes => Some((u.trim_end_matches('/').to_string(), k.clone())),
+        (None, _) => connected().map(|(u, k, _)| (u, k)),
+        _ => None,
+    }
+}
+
 /// Opens a live view when the results will be uploaded without asking: a connected machine, or --upload --yes.
 async fn go_live(target: &str, mode: &str, upload: &Option<String>, key: &Option<String>, yes: bool, no_upload: bool) -> Option<progress::Live> {
-    if no_upload { return None; }
-    let (url, k) = match (upload, key, connected()) {
-        (Some(u), Some(k), _) if yes => (u.trim_end_matches('/').to_string(), k.clone()),
-        (None, _, Some((u, k, _))) => (u, k),
-        _ => return None,
-    };
+    let (url, k) = live_target(upload, key, yes, no_upload, connected)?;
     let live = progress::start(&url, &k, target, mode).await?;
     println!("  Watch live: {}\n", live.link);
     Some(live)
@@ -354,6 +481,11 @@ async fn go_live(target: &str, mode: &str, upload: &Option<String>, key: &Option
 
 /// After a scan: an explicit --upload asks first (unless --yes); a connected machine uploads automatically.
 async fn deliver(r: &Report, upload: Option<String>, key: Option<String>, yes: bool, no_upload: bool, live: Option<progress::Live>) -> anyhow::Result<()> {
+    deliver_with(r, upload, key, yes, no_upload, live, connected).await
+}
+
+async fn deliver_with(r: &Report, upload: Option<String>, key: Option<String>, yes: bool, no_upload: bool, live: Option<progress::Live>,
+                      connected: impl FnOnce() -> Option<(String, String, String)>) -> anyhow::Result<()> {
     let run = live.as_ref().map(|l| l.run.clone());
     if let Some(l) = live { l.finish().await; }
     if no_upload { return Ok(()); }
@@ -366,11 +498,24 @@ async fn deliver(r: &Report, upload: Option<String>, key: Option<String>, yes: b
     Ok(())
 }
 
-/// Opt-in upload of the inventory. Code snippets are removed first; keys are never in a report.
-async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool, run: Option<&str>) -> anyhow::Result<()> {
-    let key = key.ok_or_else(|| anyhow::anyhow!("--upload needs --key (your workspace upload key)"))?;
+/// The answer to "Send it? [y/N]": y or yes, in any case. Anything else, including nothing, is no.
+fn confirmed(answer: &str) -> bool {
+    let a = answer.trim();
+    a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
+}
+
+/// What is uploaded: the report without code snippets (keys are never in a report).
+fn upload_copy(r: &Report) -> Report {
     let mut r = r.clone();
     for l in r.locks.iter_mut() { if l.id.starts_with("code:") { l.extra = None; } }
+    r
+}
+
+/// Opt-in upload of the inventory. Code snippets are removed first; keys are never in a report.
+/// A refused upload is an error, so scripts and CI see a failed exit code.
+async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool, run: Option<&str>) -> anyhow::Result<()> {
+    let key = key.ok_or_else(|| anyhow::anyhow!("--upload needs --key (your workspace upload key)"))?;
+    let r = upload_copy(r);
     if !yes {
         println!("  Upload to {url}: {} locks and {} endpoints. Algorithms, key sizes, hostnames, file paths and rules. No keys, no code.", r.locks.len(), r.endpoints.len());
         use std::io::Write;
@@ -378,7 +523,7 @@ async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool, run: Option<&
         std::io::stdout().flush().ok();
         let mut a = String::new();
         std::io::stdin().read_line(&mut a)?;
-        if !a.trim().eq_ignore_ascii_case("y") { println!("  Not sent.\n"); return Ok(()); }
+        if !confirmed(&a) { println!("  Not sent.\n"); return Ok(()); }
     }
     let base = url.trim_end_matches('/');
     let mut req = reqwest::Client::new().post(format!("{base}/api/upload")).bearer_auth(key).json(&r);
@@ -386,10 +531,9 @@ async fn send(r: &Report, url: &str, key: Option<&str>, yes: bool, run: Option<&
     let res = req.send().await?;
     let v: serde_json::Value = res.json().await.unwrap_or_default();
     match v.get("dashboard").and_then(|d| d.as_str()) {
-        Some(d) => println!("  Uploaded. Dashboard: {base}{d}\n"),
-        None => println!("  Upload failed: {}\n", v.get("error").and_then(|e| e.as_str()).unwrap_or("no answer")),
+        Some(d) => { println!("  Uploaded. Dashboard: {base}{d}\n"); Ok(()) }
+        None => anyhow::bail!("upload to {base} failed: {}", v.get("error").and_then(|e| e.as_str()).unwrap_or("no answer")),
     }
-    Ok(())
 }
 
 #[tokio::main]
@@ -431,18 +575,8 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             // images the repositories use: database images by default, every image with --all-repo-images
-            for repo in &repos {
-                for i in files::referenced_images(repo) {
-                    if (all_repo_images || files::db_kind_of_image(&i).is_some()) && !images.contains(&i) {
-                        notes.push(format!("{i} is referenced in {}{}; scanned as an image.", repo.display(), files::db_kind_of_image(&i).map(|k| format!(" ({k} database)")).unwrap_or_default()));
-                        images.push(i);
-                    }
-                }
-            }
-            const MAX_IMAGES: usize = 40;
-            if images.len() > MAX_IMAGES { notes.push(format!("{} images found; the first {MAX_IMAGES} were scanned.", images.len())); images.truncate(MAX_IMAGES); }
-            let target = domain.clone().map(|d| discover::clean(&d)).unwrap_or_else(|| if kubernetes { "Kubernetes cluster".into() } else {
-                repos.first().map(|p| p.display().to_string()).or_else(|| images.first().cloned()).or_else(|| db_targets.first().map(|d| d.0.clone())).unwrap_or_default() });
+            add_repo_images(&mut images, &mut notes, &repos, all_repo_images);
+            let target = scan_target(domain.as_deref(), kubernetes, &repos, &images, &db_targets);
             let live = go_live(&target, "scan", &upload, &key, yes, no_upload).await;
             progress::emit(serde_json::json!({"t": "plan", "domain": domain.as_ref().map(|d| discover::clean(d)),
                 "repos": repos.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(), "images": images,
@@ -464,8 +598,7 @@ async fn main() -> anyhow::Result<()> {
                     let sem = sem.clone();
                     tasks.push(tokio::spawn(async move {
                         let _p = sem.acquire().await;
-                        let pre = match kind { "PostgreSQL" => tls::Prelude::Postgres, "MySQL" => tls::Prelude::Mysql, _ => tls::Prelude::None };
-                        tls::probe_with(&host, port, pre, kind).await
+                        tls::probe_with(&host, port, prelude_for(kind), kind).await
                     }));
                 }
                 for (host, port) in tls_services.clone() {
@@ -542,8 +675,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Connect { url, key } => connect(&url, &key).await?,
         Cmd::Login { url } => login(url).await?,
         Cmd::Disconnect => {
-            let p = config_path();
-            if p.exists() { std::fs::remove_file(&p)?; println!("\n  Disconnected. Scans will no longer upload.\n"); } else { println!("\n  Not connected.\n"); }
+            if disconnect_at(&config_path())? { println!("\n  Disconnected. Scans will no longer upload.\n"); } else { println!("\n  Not connected.\n"); }
         }
     }
     Ok(())
