@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 static TX: OnceLock<UnboundedSender<Value>> = OnceLock::new();
 
 pub fn emit(v: Value) {
+    crate::term::on_event(&v);
     if let Some(t) = TX.get() { let _ = t.send(v); }
 }
 

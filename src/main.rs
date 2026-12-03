@@ -324,6 +324,7 @@ async fn main() -> anyhow::Result<()> {
             let d = discover::clean(&domain);
             anyhow::ensure!(discover::valid_domain(&d), "not a domain: {domain}");
             term::header("check");
+            term::start_spinner();
             let live = go_live(&d, "check", &upload, &key, yes, no_upload).await;
             progress::emit(serde_json::json!({"t": "plan", "domain": d, "repos": [], "images": []}));
             let (eps, f, run, notes) = outside(&d, &hosts, &ssh, !no_ct, limit).await;
@@ -335,6 +336,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Scan { domain, repos, images, hosts, ssh, no_ct, limit, data_years, upload, key, yes, no_upload, out } => {
             term::header("scan");
+            term::start_spinner();
             let mut eps = vec![];
             let mut engines = vec![];
             let mut notes = vec![];
@@ -380,7 +382,7 @@ async fn main() -> anyhow::Result<()> {
                     status: match &info.error { Some(e) => format!("failed: {e}"), None => "ok".into() }, secs: t.elapsed().as_secs_f32(),
                     target: img.clone(), detail: if info.os.is_empty() { info.summary.clone() } else { format!("{} · {}", info.os, info.summary) }, ..Default::default() };
                 term::engine(&irun);
-                if info.error.is_none() { println!("              {}", irun.detail); }
+                if info.error.is_none() && !term::live() { println!("              {}", irun.detail); }
                 engine_event(&irun, img, usize::from(info.capable.is_some()));
                 if let Some(capable) = info.capable {
                     findings.push(Finding { key: format!("imgtls:{img}"), title: img.clone(), what: "TLS library in the image".into(),
