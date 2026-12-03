@@ -13,25 +13,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          # one macOS runner builds both Mac targets (macOS arm64 runners are often short of capacity)
+          - { os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+          - { os: ubuntu-22.04, targets: "x86_64-unknown-linux-gnu" }
+          - { os: ubuntu-22.04-arm, targets: "aarch64-unknown-linux-gnu" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - name: Build and package
         run: |
-          mkdir pkg && cp target/${{ matrix.target }}/release/rot8 README.md LICENSE pkg/
-          tar -czf rot8-${{ matrix.target }}.tar.gz -C pkg .
+          for t in ${{ matrix.targets }}; do
+            rustup target add "$t"
+            cargo build --release --locked --target "$t"
+            rm -rf pkg && mkdir pkg && cp "target/$t/release/rot8" README.md LICENSE pkg/
+            tar -czf "rot8-$t.tar.gz" -C pkg .
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: rot8-${{ matrix.target }}
-          path: rot8-${{ matrix.target }}.tar.gz
+          name: rot8-${{ matrix.os }}
+          path: rot8-*.tar.gz
 
   publish:
     needs: build
