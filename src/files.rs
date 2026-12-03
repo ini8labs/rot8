@@ -4,10 +4,29 @@ use crate::model::{Class, Finding, Place};
 use base64::Engine;
 use regex::Regex;
 use std::path::Path;
+use std::sync::LazyLock;
 use walkdir::WalkDir;
 
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "vendor", "dist", "build", ".venv", "venv", "__pycache__", ".next", ".terraform"];
 const CODE_EXT: &[&str] = &["py", "go", "java", "kt", "js", "mjs", "ts", "tsx", "rb", "cs", "rs", "php", "swift", "scala"];
+
+fn rx(s: &str) -> Regex { Regex::new(s).unwrap() }
+
+static PATTERNS: LazyLock<Vec<Pat>> = LazyLock::new(patterns);
+static PEM: LazyLock<Regex> = LazyLock::new(|| rx(r"-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END ([A-Z0-9 ]+)-----"));
+/// Where a PEM body that sits in a source string is split into several literals: `"...\n" + "..."`, `"..." "..."`.
+static STRING_SEAM: LazyLock<Regex> = LazyLock::new(|| rx(r#"["'`]\s*\+?\s*["'`]"#));
+/// A PEM block, or a run of base64 long enough to be key material, inside a line of code.
+static SECRETISH: LazyLock<Regex> = LazyLock::new(|| rx(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|$)|[A-Za-z0-9+/=]{40,}"));
+static DB_URL: LazyLock<Regex> = LazyLock::new(|| rx(r#"\b(postgres(?:ql)?|mysql|mariadb|mongodb|rediss?)(\+[A-Za-z0-9_]+)?://([^\s'"`<>]+)"#));
+static DB_HOST: LazyLock<Regex> = LazyLock::new(|| rx(r"^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$"));
+static DOCKER_FROM: LazyLock<Regex> = LazyLock::new(|| rx(r"(?im)^[ \t]*FROM[ \t]+(?:--platform=\S+[ \t]+)?(\S+)(?:[ \t]+AS[ \t]+(\S+))?"));
+static YAML_IMAGE: LazyLock<Regex> = LazyLock::new(|| rx(r#"(?m)^[ \t]*-?[ \t]*image:[ \t]*["']?([^"'\s]+)"#));
+static NGX_SSL_DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)(?:^|[\s;{])ssl_[a-z0-9_]+[ \t]+[^;=\n]*;"));
+static NGX_SERVER: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)(?:^|[\s;{])server_name\s+([^;]+);"));
+static NGX_PROTOS: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)(?:^|[\s;{])ssl_protocols\s+([^;]+);"));
+static NGX_CURVE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?:^|[\s;{])ssl_ecdh_curve\s+([^;]+);"));
+static SSH_KEX: LazyLock<Regex> = LazyLock::new(|| rx(r"(?mi)^\s*KexAlgorithms(?:[ \t]*=[ \t]*|[ \t]+)(\S+)"));
 
 struct Pat {
     re: Regex,
@@ -33,10 +52,21 @@ fn place(kind: &str, root: &Path, file: &Path, line: Option<usize>, how: &str) -
     Place { kind: kind.into(), path: match line { Some(l) => format!("{rel}:{l}"), None => rel }, how: how.into() }
 }
 
+/// Every file under `root` in a stable order (sorted by name in each folder), leaving out dependency, build and VCS
+/// folders below the root. The root itself is always walked, whatever it is called.
+fn walk(root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+    WalkDir::new(root).sort_by_file_name().into_iter()
+        .filter_entry(|e| e.depth() == 0 || !(e.file_type().is_dir() && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())))
+        .flatten()
+}
+
+/// PEM blocks in a file. A block may sit in a source string: escaped newlines (`\n`, JSON `\/`) and the seams between
+/// concatenated literals are undone before the body is decoded. Header lines (`Proc-Type: ...`) are skipped.
 fn pem_blocks(text: &str) -> Vec<(String, Vec<u8>)> {
-    let re = Regex::new(r"-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END ([A-Z0-9 ]+)-----").unwrap();
-    re.captures_iter(text).filter_map(|c| {
-        let b64: String = c[2].lines().filter(|l| !l.contains(':')).collect::<Vec<_>>().join("").split_whitespace().collect();
+    PEM.captures_iter(text).filter_map(|c| {
+        let body = c[2].replace("\\r", "").replace("\\n", "\n").replace("\\/", "/");
+        let body = STRING_SEAM.replace_all(&body, "\n");
+        let b64: String = body.lines().filter(|l| !l.contains(':')).flat_map(|l| l.split_whitespace()).collect();
         base64::engine::general_purpose::STANDARD.decode(b64).ok().map(|d| (c[1].to_string(), d))
     }).collect()
 }
@@ -59,49 +89,106 @@ fn key_kind(label: &str, der: &[u8]) -> String {
     }
 }
 
-/// Database connection strings: scheme://user:pass@host:port/db?params. Credentials are never kept.
+/// The line of code shown with a finding: trimmed, at most 140 characters, and with PEM blocks and long base64 runs
+/// (key material, tokens) replaced so a finding never carries a secret.
+fn snippet(line: &str) -> String {
+    SECRETISH.replace_all(line.trim(), "[redacted]").chars().take(140).collect()
+}
+
+/// Whether a connection string requires TLS, from its scheme (`base` plus an optional `+driver`) and its query string.
+fn conn_requires_tls(base: &str, driver: &str, query: &str) -> bool {
+    let params: Vec<(String, String)> = query.split(['&', ';']).filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase())).collect();
+    let get = |names: &[&str]| params.iter().rev().find(|(k, _)| names.contains(&k.as_str())).map(|(_, v)| v.as_str());
+    match base {
+        // libpq sslmode; pgjdbc, node-postgres and asyncpg also take ssl=
+        "postgres" | "postgresql" => matches!(get(&["sslmode"]), Some("require" | "verify-ca" | "verify-full" | "no-verify"))
+            || matches!(get(&["ssl"]), Some("true" | "1" | "require" | "verify-ca" | "verify-full")),
+        // mysql client ssl-mode, mysqlclient ssl_mode, Connector/J sslMode, Go driver tls=true|skip-verify|<config name>
+        "mysql" | "mariadb" => matches!(get(&["ssl-mode", "ssl_mode", "sslmode"]), Some(v) if v.starts_with("require") || v.starts_with("verify"))
+            || matches!(get(&["tls"]), Some(v) if !matches!(v, "false" | "0" | "preferred" | ""))
+            || get(&["requiressl"]) == Some("true"),
+        "rediss" => true,
+        "redis" => false,
+        // MongoDB: an explicit tls/ssl option wins; otherwise mongodb+srv defaults to TLS
+        _ => match get(&["tls", "ssl"]) { Some(v) => v == "true", None => driver == "+srv" },
+    }
+}
+
+/// Database connection strings: scheme://user:pass@host:port/db?params. Credentials are never kept: only
+/// `scheme://host[:port]` leaves this function, and a string whose host part is not a plain host list is dropped.
 fn db_conns(text: &str) -> Vec<(String, String, bool, usize)> {
-    let re = Regex::new(r#"\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://([^\s'"`<>]+)"#).unwrap();
     let mut out = vec![];
     for (ln, l) in text.lines().enumerate() {
-        for c in re.captures_iter(l) {
-            let scheme = c[1].to_lowercase();
-            let rest = c[2].to_string();
-            let hostpart = rest.rsplit_once('@').map(|(_, h)| h.to_string()).unwrap_or(rest.clone());
-            let host = hostpart.split(['/', '?']).next().unwrap_or("").to_string();
-            let h = host.split(':').next().unwrap_or("").to_lowercase();
-            if h.is_empty() || h == "localhost" || h.starts_with("127.") || h == "0.0.0.0" || h.contains('$') || h.contains('{') || h == "host" || h == "hostname" { continue; }
-            let q = rest.to_lowercase();
-            let (kind, tls) = match scheme.as_str() {
-                "postgres" | "postgresql" => ("PostgreSQL", q.contains("sslmode=require") || q.contains("sslmode=verify")),
-                "mysql" | "mariadb" => ("MySQL", q.contains("ssl-mode=required") || q.contains("ssl-mode=verify") || q.contains("tls=true") || q.contains("sslmode=require")),
-                "rediss" => ("Redis", true),
-                "redis" => ("Redis", false),
-                _ => ("MongoDB", scheme.contains("+srv") || q.contains("tls=true") || q.contains("ssl=true")),
-            };
-            out.push((kind.to_string(), format!("{scheme}://{host}"), tls, ln + 1));
+        for c in DB_URL.captures_iter(l) {
+            let base = c[1].to_lowercase();
+            let driver = c.get(2).map(|m| m.as_str().to_lowercase()).unwrap_or_default();
+            let rest = &c[3];
+            let hostpart = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+            let host = hostpart.split(['/', '?']).next().unwrap_or("").trim_end_matches(['.', ',', ';', ')']);
+            let first = host.split(',').next().unwrap_or("");
+            let h = match first.strip_prefix('[') { Some(v6) => v6.split(']').next().unwrap_or(""), None => first.split(':').next().unwrap_or("") }.to_lowercase();
+            if h.is_empty() || h == "localhost" || h.starts_with("127.") || h == "0.0.0.0" || h == "::1" || h.contains('$') || h.contains('{') || h == "host" || h == "hostname" { continue; }
+            if !host.split(',').all(|x| DB_HOST.is_match(x)) { continue; }
+            let query = hostpart.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let kind = match base.as_str() { "postgres" | "postgresql" => "PostgreSQL", "mysql" | "mariadb" => "MySQL", "redis" | "rediss" => "Redis", _ => "MongoDB" };
+            out.push((kind.to_string(), format!("{base}{driver}://{host}"), conn_requires_tls(&base, &driver, query), ln + 1));
         }
     }
     out
 }
 
+/// nginx config with `#` comments blanked out (line count kept, so line numbers still match the file).
+fn strip_hash_comments(text: &str) -> String {
+    text.lines().map(|l| l.split('#').next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether an `ssl_ecdh_curve` value offers a post-quantum group (X25519MLKEM768, SecP256r1MLKEM768, ...).
+/// OpenSSL group names are not case-sensitive.
+fn curve_is_pq(curve: &str) -> bool { curve.to_ascii_uppercase().contains("MLKEM") }
+
+/// sshd `-list` entries may use `*` and `?` wildcards.
+fn glob(pat: &[u8], s: &[u8]) -> bool {
+    match (pat.first(), s.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => glob(&pat[1..], s) || (!s.is_empty() && glob(pat, &s[1..])),
+        (Some(b'?'), Some(_)) => glob(&pat[1..], &s[1..]),
+        (Some(a), Some(b)) if a == b => glob(&pat[1..], &s[1..]),
+        _ => false,
+    }
+}
+
+/// Whether an sshd `KexAlgorithms` value leaves a post-quantum key exchange on. No value means the OpenSSH default,
+/// which offers one; `+list` and `^list` add to that default, so it stays on; `-list` removes from it, so it stays on
+/// unless every default post-quantum method is removed. A plain list is on only if it names one.
+fn ssh_kex_pq(kex: Option<&str>) -> bool {
+    const DEFAULT_PQ: &[&str] = &["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"];
+    let Some(k) = kex.map(|k| k.trim_matches('"')) else { return true };
+    match k.as_bytes().first() {
+        Some(b'+' | b'^') => true,
+        Some(b'-') => DEFAULT_PQ.iter().any(|d| !k[1..].split(',').any(|r| glob(r.as_bytes(), d.as_bytes()))),
+        _ => crate::ssh::PQ_KEX.iter().any(|p| k.contains(p)),
+    }
+}
+
 /// Container images a repository uses: Dockerfile FROM lines, compose and Kubernetes `image:` fields.
+/// Build stages named with `AS` are not images, and neither are templated or `${ARG}` references.
 pub fn referenced_images(root: &Path) -> Vec<String> {
-    let from = Regex::new(r"(?im)^\s*FROM\s+(?:--platform=\S+\s+)?([^\s]+)").unwrap();
-    let image = Regex::new(r#"(?m)^\s*-?\s*image:\s*["']?([^"'\s]+)"#).unwrap();
     let mut out: Vec<String> = vec![];
-    let walker = WalkDir::new(root).into_iter().filter_entry(|e| !(e.file_type().is_dir() && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())));
-    for e in walker.flatten() {
+    for e in walk(root) {
         if !e.file_type().is_file() { continue; }
         let name = e.file_name().to_string_lossy().to_lowercase();
         let is_docker = name.starts_with("dockerfile") || name.ends_with(".dockerfile");
         let is_yaml = name.ends_with(".yaml") || name.ends_with(".yml");
         if !(is_docker || is_yaml) { continue; }
         let Ok(t) = std::fs::read_to_string(e.path()) else { continue };
-        let re = if is_docker { &from } else { &image };
+        let re = if is_docker { &*DOCKER_FROM } else { &*YAML_IMAGE };
+        let mut stages: Vec<String> = vec![];
         for c in re.captures_iter(&t) {
             let i = c[1].to_string();
-            if i.contains('$') || i.contains('{') || i.eq_ignore_ascii_case("scratch") || i.contains(" as ") || !i.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false) { continue; }
+            let is_stage = stages.contains(&i.to_lowercase());
+            if let Some(alias) = c.get(2) { stages.push(alias.as_str().to_lowercase()); }
+            if is_stage || i.contains('$') || i.contains('{') || i.eq_ignore_ascii_case("scratch") || !i.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false) { continue; }
             if !out.contains(&i) { out.push(i); }
         }
     }
@@ -124,11 +211,9 @@ pub fn db_kind_of_image(image: &str) -> Option<&'static str> {
 }
 
 pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
-    let pats = patterns();
     let mut out = vec![];
     let mut files = 0;
-    let walker = WalkDir::new(root).into_iter().filter_entry(|e| !(e.file_type().is_dir() && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())));
-    for e in walker.flatten() {
+    for e in walk(root) {
         if !e.file_type().is_file() { continue; }
         let path = e.path();
         let Ok(meta) = e.metadata() else { continue };
@@ -143,10 +228,12 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
         let mut blocks = if text.contains("-----BEGIN ") { pem_blocks(&text) } else { vec![] };
         if blocks.iter().filter(|(l, _)| l == "CERTIFICATE").count() >= 20 { blocks.retain(|(l, _)| l != "CERTIFICATE"); }
         if blocks.is_empty() && ["der", "cer", "crt"].contains(&ext.as_str()) && bytes.first() == Some(&0x30) { blocks.push(("CERTIFICATE".into(), bytes.clone())); }
+        // trust-store locations are judged inside the scanned tree, not by where the tree happens to live
+        let in_tree = format!("/{}", path.strip_prefix(root).unwrap_or(path).display());
         for (label, der) in blocks {
             if label == "CERTIFICATE" {
                 let ci = crate::tls::cert_info(&der);
-                if ci.key == "unreadable" || crate::engines::is_trust_store(&path.display().to_string()) { continue; }
+                if ci.key == "unreadable" || crate::engines::is_trust_store(&in_tree) { continue; }
                 out.push(Finding {
                     key: format!("cert:{}|{}", ci.subject, ci.not_after), title: if ci.subject.is_empty() { name.clone() } else { ci.subject.clone() },
                     what: if ci.is_ca { format!("CA certificate, valid to {}", ci.not_after) } else { format!("Certificate, valid to {}", ci.not_after) },
@@ -162,13 +249,13 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
             }
         }
 
-        // nginx TLS config
-        if (ext == "conf" || name == "nginx.conf") && text.contains("ssl_") {
-            let server = Regex::new(r"server_name\s+([^;]+);").unwrap().captures(&text).map(|c| c[1].split_whitespace().next().unwrap_or("").to_string());
-            let protos = Regex::new(r"ssl_protocols\s+([^;]+);").unwrap().captures(&text).map(|c| c[1].to_string());
-            let curve = Regex::new(r"(?m)^\s*ssl_ecdh_curve\s+([^;]+);").unwrap();
-            let (line_no, curve_val) = text.lines().enumerate().find_map(|(i, l)| curve.captures(l).map(|c| (i + 1, c[1].trim().to_string()))).unzip();
-            let pq = curve_val.as_deref().map(|c| c.contains("X25519MLKEM768")).unwrap_or(false);
+        // nginx TLS config: needs at least one nginx-style `ssl_* value;` directive (not `ssl_x = y` as in postgresql.conf)
+        let conf = if ext == "conf" || name == "nginx.conf" { strip_hash_comments(&text) } else { String::new() };
+        if NGX_SSL_DIRECTIVE.is_match(&conf) {
+            let server = NGX_SERVER.captures(&conf).map(|c| c[1].split_whitespace().next().unwrap_or("").to_string());
+            let protos = NGX_PROTOS.captures(&conf).map(|c| c[1].trim().to_string());
+            let (line_no, curve_val) = conf.lines().enumerate().find_map(|(i, l)| NGX_CURVE.captures(l).map(|c| (i + 1, c[1].trim().to_string()))).unzip();
+            let pq = curve_val.as_deref().map(curve_is_pq).unwrap_or(false);
             let tls13 = protos.as_deref().map(|p| p.contains("TLSv1.3")).unwrap_or(true);
             let host = server.filter(|s| !s.is_empty() && s != "_" && !s.contains('*'));
             out.push(Finding {
@@ -181,13 +268,12 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
         }
 
         // sshd_config
-        if name == "sshd_config" || name.ends_with("sshd_config") {
-            let kex = Regex::new(r"(?mi)^\s*KexAlgorithms\s+(\S+)").unwrap().captures(&text).map(|c| c[1].to_string());
-            let pq = kex.as_deref().map(|k| crate::ssh::PQ_KEX.iter().any(|p| k.contains(p))).unwrap_or(false);
+        if name.ends_with("sshd_config") {
+            let kex = SSH_KEX.captures(&text).map(|c| c[1].to_string());
             out.push(Finding {
                 key: format!("sshcfg:{}", path.display()), title: name.clone(), what: "SSH server config".into(),
                 algorithm: kex.clone().unwrap_or_else(|| "OpenSSH default".into()), place: place("Config", root, path, None, "sshd_config"),
-                internet_facing: false, class: Class::SshConfig { pq: pq || kex.is_none() }, extra: None,
+                internet_facing: false, class: Class::SshConfig { pq: ssh_kex_pq(kex.as_deref()) }, extra: None,
             });
         }
 
@@ -208,12 +294,12 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
         if CODE_EXT.contains(&ext.as_str()) {
             for (i, l) in text.lines().enumerate() {
                 if l.len() > 400 { continue; }
-                for p in &pats {
+                for p in PATTERNS.iter() {
                     if p.re.is_match(l) {
                         out.push(Finding {
                             key: format!("code:{}:{}", path.display(), p.algorithm), title: path.file_name().unwrap().to_string_lossy().to_string(),
                             what: p.title.into(), algorithm: p.algorithm.into(), place: place("Code", root, path, Some(i + 1), "Source code"),
-                            internet_facing: false, class: p.class.clone(), extra: Some(l.trim().chars().take(140).collect()),
+                            internet_facing: false, class: p.class.clone(), extra: Some(snippet(l)),
                         });
                     }
                 }
@@ -221,11 +307,6 @@ pub fn scan_dir(root: &Path, kind: &str) -> (Vec<Finding>, usize) {
         }
     }
     (out, files)
-}
-
-fn sha2_short(b: &[u8]) -> Vec<u8> {
-    use sha2::Digest;
-    sha2::Sha256::digest(b)[..8].to_vec()
 }
 
 #[cfg(test)]
