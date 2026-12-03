@@ -99,7 +99,9 @@ pub fn scanned_table_with(r: &Report, logos: bool) -> String {
             _ => p.path.starts_with(&format!("{base}/")) || p.path.starts_with(&format!("{base}:")),
         })).count();
         let what = runs.iter().map(|e| {
-            let unit = if e.what == "Outside" { "endpoints" } else if e.name == "cbomkit-theia" { "crypto assets" } else if e.name.starts_with("rot8 image") { "TLS packages" } else { "files" };
+            let (one, many) = if e.what == "Outside" { ("endpoint", "endpoints") } else if e.what == "Databases" { ("target", "targets") }
+                else if e.name == "cbomkit-theia" { ("crypto asset", "crypto assets") } else if e.name.starts_with("rot8 image") { ("TLS package", "TLS packages") } else { ("file", "files") };
+            let unit = if e.items == 1 { one } else { many };
             let state = if e.status == "ok" { String::new() } else { format!("<div style=\"color:#b42318;font-size:12.5px;line-height:1.4;margin-top:3px\">{}{}</div>", "Not read: ", esc(e.status.trim_start_matches("found nothing: ").trim_start_matches("failed: "))) };
             format!("<div style=\"margin-bottom:4px\"><b style=\"color:var(--ink)\">{}</b> · {} {unit}{}{state}</div>", esc(&e.name), e.items,
                 if e.left_out > 0 { format!(" · {} public root CAs left out", e.left_out) } else { String::new() })
@@ -230,33 +232,73 @@ pub fn html(r: &Report, web: bool) -> String {
         write!(s, r#"<section class="cta"><div><h3>This is the outside view. Most locks are inside.</h3><p>Run the open-source scanner on your network. It checks code, configs and internal endpoints, and sends nothing unless you say yes.</p></div>
 <div class="cmd">$ rot8 scan --domain {d} --repos ./code</div></section>"#, d = esc(&r.target)).ok();
     }
-    write!(s, r#"<div class="foot">{mark}Rot8 0.1 · an open-source project by INI8 Labs</div></main></body></html>"#,
-        mark = MARK.replacen("<svg ", "<svg width=\"22\" height=\"22\" aria-hidden=\"true\" ", 1)).ok();
+    write!(s, r#"<div class="foot">{mark}Rot8 0.1 · an open-source project by INI8 Labs</div></main></body></html>"#, mark = foot_mark()).ok();
     s
+}
+
+/// The small mark in the report footer. Its gradient gets its own id: the wordmark in the header
+/// already uses id "a", and a second element with that id would make the mark paint with the
+/// wordmark's gradient (and the page would have duplicate ids).
+fn foot_mark() -> String {
+    MARK.replacen("<svg ", "<svg width=\"22\" height=\"22\" aria-hidden=\"true\" ", 1)
+        .replace("id=\"a\"", "id=\"rot8-foot-a\"").replace("url(#a)", "url(#rot8-foot-a)")
+}
+
+/// What kind of cryptographic asset a lock is, as CycloneDX `cryptoProperties`.
+fn crypto_properties(l: &Lock) -> serde_json::Value {
+    use serde_json::json;
+    let tls_like = ["ep:", "cfg:", "sshcfg:", "dbconn:", "mx:", "imgtls:"];
+    if tls_like.iter().any(|p| l.id.starts_with(p)) {
+        // endpoints, server configs, database connections, mail and TLS libraries in images are all about the handshake
+        json!({"assetType": "protocol", "protocolProperties": {"type": if l.what.contains("SSH") { "ssh" } else { "tls" }}})
+    } else if l.id.starts_with("cert:") {
+        json!({"assetType": "certificate", "certificateProperties": {"subjectName": l.title, "certificateFormat": "X.509"}})
+    } else if l.id.starts_with("key:") {
+        json!({"assetType": "related-crypto-material", "relatedCryptoMaterialProperties": {"type": "private-key"}})
+    } else {
+        json!({"assetType": "algorithm", "algorithmProperties": {"primitive": if l.algorithm.contains("ECDH") { "key-agree" } else if l.what.contains("ncrypt") { "pke" } else { "signature" }}})
+    }
+}
+
+/// `when` as written by `now_string` ("4 December 2026, 10:20 UTC") in RFC 3339, which CycloneDX
+/// requires for `metadata.timestamp`. None for anything else.
+fn rfc3339(when: &str) -> Option<String> {
+    let p: Vec<&str> = when.split_whitespace().collect();
+    let [day, month, year, hm, "UTC"] = p.as_slice() else { return None };
+    let month = (1u8..=12).find_map(|m| time::Month::try_from(m).ok().filter(|x| x.to_string() == *month))?;
+    let year: i32 = year.strip_suffix(',')?.parse().ok().filter(|y| (1000..=9999).contains(y))?;
+    let date = time::Date::from_calendar_date(year, month, day.parse().ok()?).ok()?;
+    let (h, m) = hm.split_once(':')?;
+    let (h, m): (u8, u8) = (h.parse().ok()?, m.parse().ok()?);
+    if h > 23 || m > 59 { return None; }
+    Some(format!("{:04}-{:02}-{:02}T{h:02}:{m:02}:00Z", date.year(), u8::from(date.month()), date.day()))
+}
+
+/// A serial number for the CBOM: a name-based UUID (RFC 4122 layout with the version-5 and variant
+/// bits set) taken from the SHA-256 of the report itself, so the same scan always gives the same
+/// CBOM and different scans give different ones.
+fn serial_number(r: &Report) -> String {
+    use sha2::{Digest, Sha256};
+    let mut b: [u8; 16] = Sha256::digest(serde_json::to_vec(r).unwrap_or_default())[..16].try_into().unwrap_or_default();
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode(b);
+    format!("urn:uuid:{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
 /// CycloneDX 1.6 CBOM with one cryptographic-asset component per lock.
 pub fn cbom(r: &Report) -> serde_json::Value {
     use serde_json::json;
     let comps: Vec<serde_json::Value> = r.locks.iter().enumerate().map(|(i, l)| {
-        let props = if l.id.starts_with("ep:") || l.id.starts_with("cfg:") || l.id.starts_with("sshcfg:") {
-            json!({"assetType": "protocol", "protocolProperties": {"type": if l.what.contains("SSH") { "ssh" } else { "tls" }}})
-        } else if l.id.starts_with("cert:") {
-            json!({"assetType": "certificate", "certificateProperties": {"subjectName": l.title, "certificateFormat": "X.509"}})
-        } else if l.id.starts_with("key:") {
-            json!({"assetType": "related-crypto-material", "relatedCryptoMaterialProperties": {"type": "private-key"}})
-        } else {
-            json!({"assetType": "algorithm", "algorithmProperties": {"primitive": if l.algorithm.contains("ECDH") { "key-agree" } else if l.what.contains("ncrypt") { "pke" } else { "signature" }}})
-        };
-        json!({"type": "cryptographic-asset", "bom-ref": format!("rot8-{i}"), "name": format!("{} · {}", l.title, l.algorithm), "cryptoProperties": props,
+        json!({"type": "cryptographic-asset", "bom-ref": format!("rot8-{i}"), "name": format!("{} · {}", l.title, l.algorithm), "cryptoProperties": crypto_properties(l),
                "evidence": {"occurrences": l.places.iter().map(|p| json!({"location": p.path})).collect::<Vec<_>>()},
                "properties": [{"name": "rot8:priority", "value": l.priority.label()}, {"name": "rot8:fix", "value": l.fix}, {"name": "rot8:action", "value": l.action},
                               {"name": "rot8:rules", "value": l.hits.iter().map(|h| h.rule.clone()).collect::<Vec<_>>().join(",")}]})
     }).collect();
-    json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
-           "metadata": {"timestamp": r.when, "tools": {"components": [{"type": "application", "name": "rot8", "version": "0.1.0", "publisher": "INI8 Labs"}]},
-                        "component": {"type": "application", "name": r.target}},
-           "components": comps})
+    let mut metadata = json!({"tools": {"components": [{"type": "application", "name": "rot8", "version": "0.1.0", "publisher": "INI8 Labs"}]},
+                              "component": {"type": "application", "name": r.target}});
+    if let Some(ts) = rfc3339(&r.when) { metadata["timestamp"] = json!(ts); }
+    json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": serial_number(r), "version": 1, "metadata": metadata, "components": comps})
 }
 
 #[cfg(test)]
