@@ -2,7 +2,7 @@
   <img src="assets/logo/rot8-lockup.svg" width="300" alt="Rot8 by INI8 Labs"/>
 </p>
 
-<p align="center"><b>Website:</b> rot8.io (coming soon) &nbsp;&middot;&nbsp; <b>Built by:</b> <a href="https://ini8labs.tech">INI8 Labs</a></p>
+<p align="center"><b>Website:</b> rot8.ini8labs.tech (coming soon) &nbsp;&middot;&nbsp; <b>Built by:</b> <a href="https://ini8labs.tech">INI8 Labs</a></p>
 
 <p align="center">
   <a href="https://github.com/ini8labs/rot8/actions/workflows/ci.yml"><img src="https://github.com/ini8labs/rot8/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
@@ -234,7 +234,7 @@ See [SECURITY.md](SECURITY.md) for responsible use and how to report a vulnerabi
 - More engines in the same report: testssl.sh (every TLS version and group offered) and sonar-cryptography (deeper source-code analysis)
 - Mail servers (SMTP STARTTLS) and VPN gateways
 - Owner verification (a DNS TXT record) for deeper checks: more ports and more names
-- Hosted dashboard at rot8.io with sign-in, team members, and data-lifetime questions per system
+- Hosted dashboard at rot8.ini8labs.tech with sign-in, team members, and data-lifetime questions per system
 
 ## Contributing
 

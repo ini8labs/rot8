@@ -5,9 +5,10 @@
 # Downloads the build for this machine from GitHub releases, checks its SHA-256, and puts `rot8`
 # in /usr/local/bin (or ~/.local/bin when that is not writable). Nothing else is changed.
 set -eu
-# the dashboard that served this script fills this in; fetched from GitHub it falls back to rot8.io
+# the dashboard that served this script fills this in; fetched from GitHub it falls back to rot8.ini8labs.tech
 DASH="__ROT8_URL__"
-case "$DASH" in __*) DASH="https://rot8.io" ;; esac
+served=1
+case "$DASH" in __*) DASH="https://rot8.ini8labs.tech"; served=0 ;; esac
 REL="https://github.com/ini8labs/rot8/releases/latest/download"
 os=$(uname -s); arch=$(uname -m)
 case "$os-$arch" in
@@ -31,5 +32,11 @@ install -m 0755 "$tmp/rot8" "$dir/rot8"
 echo "Installed $dir/rot8 ($("$dir/rot8" --version))"
 case ":$PATH:" in *":$dir:"*) ;; *) echo "Add it to your PATH:  export PATH=\"$dir:\$PATH\"" ;; esac
 echo
-echo "Next, connect this machine to your dashboard:"
-echo "  rot8 login --url $DASH"
+echo "Try it:"
+echo "  rot8 check yourcompany.com    # what the internet sees"
+echo "  rot8 scan --repos .           # keys, certificates, configs and code in this folder"
+if [ "$served" -eq 1 ]; then
+  echo
+  echo "Then connect this machine to your dashboard, so every scan streams there:"
+  echo "  rot8 login --url $DASH"
+fi

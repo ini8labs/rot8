@@ -463,8 +463,8 @@ fn disconnect_removes_the_file_once() {
 fn login_goes_to_the_flag_then_rot8_url_then_rot8_io() {
     assert_eq!(login_base(Some("https://dash.example.com/".into()), Some("http://env.example.com".into())), "https://dash.example.com");
     assert_eq!(login_base(None, Some("http://localhost:8088/".into())), "http://localhost:8088");
-    assert_eq!(login_base(None, None), "https://rot8.io");
-    assert_eq!(login_base(None, Some(String::new())), "https://rot8.io", "an empty ROT8_URL is not an address");
+    assert_eq!(login_base(None, None), "https://rot8.ini8labs.tech");
+    assert_eq!(login_base(None, Some(String::new())), "https://rot8.ini8labs.tech", "an empty ROT8_URL is not an address");
     assert_eq!(login_base(Some(String::new()), Some("http://env.example.com".into())), "http://env.example.com");
 }
 

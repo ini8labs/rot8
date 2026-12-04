@@ -3,7 +3,7 @@
 //! (`rot8 login`) without copying keys.
 //!
 //! Configuration (environment of `rot8 serve`, read once into a `Config` by `server::run`):
-//!   ROT8_BASE_URL               public address, e.g. https://rot8.io (links in emails, OAuth redirect)
+//!   ROT8_BASE_URL               public address, e.g. https://rot8.ini8labs.tech (links in emails, OAuth redirect)
 //!   ROT8_GOOGLE_CLIENT_ID/SECRET Google OAuth client (the Google button shows only when set)
 //!   ROT8_RESEND_KEY, ROT8_MAIL_FROM  sends sign-in emails through Resend; without them, on a local
 //!                               address the sign-in link is shown on the page (development only)

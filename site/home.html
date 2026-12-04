@@ -509,7 +509,7 @@ footer .copyline{margin-top:48px;padding-top:18px;border-top:1px solid #23262f;f
         <span class="no">01</span><span class="kicker">Terminal</span>
         <h3>macOS and Linux</h3>
         <p>Checks the SHA-256 before it installs anything.</p>
-        <pre data-cmd="curl -fsSL https://rot8.io/install.sh | sh&#10;rot8 scan --repos ."><button class="copy" type="button" data-copy>{{icon:download}}<span>Copy</span></button><span class="pr">$</span> curl -fsSL <span data-origin>https://rot8.io</span>/install.sh | sh
+        <pre data-cmd="curl -fsSL https://rot8.ini8labs.tech/install.sh | sh&#10;rot8 scan --repos ."><button class="copy" type="button" data-copy>{{icon:download}}<span>Copy</span></button><span class="pr">$</span> curl -fsSL <span data-origin>https://rot8.ini8labs.tech</span>/install.sh | sh
 <span class="pr">$</span> rot8 scan --repos .</pre>
         <div class="spacer"></div>
         <div class="foot"><a class="link" href="https://github.com/ini8labs/rot8#readme">Quick start {{icon:arrow-right}}</a></div>
@@ -526,7 +526,7 @@ footer .copyline{margin-top:48px;padding-top:18px;border-top:1px solid #23262f;f
         <span class="no">03</span><span class="kicker">Cluster</span>
         <h3>Kubernetes</h3>
         <p>A read-only daily job that finds running images, TLS services and databases. It never reads secrets.</p>
-        <pre data-cmd="kubectl apply -f https://rot8.io/kubernetes.yaml"><button class="copy" type="button" data-copy>{{icon:download}}<span>Copy</span></button><span class="pr">$</span> kubectl apply -f <span data-origin>https://rot8.io</span>/kubernetes.yaml</pre>
+        <pre data-cmd="kubectl apply -f https://rot8.ini8labs.tech/kubernetes.yaml"><button class="copy" type="button" data-copy>{{icon:download}}<span>Copy</span></button><span class="pr">$</span> kubectl apply -f <span data-origin>https://rot8.ini8labs.tech</span>/kubernetes.yaml</pre>
         <div class="spacer"></div>
         <div class="foot"><a class="link" href="/signin">Get an agent key {{icon:arrow-right}}</a></div>
       </div>
@@ -571,10 +571,10 @@ footer .copyline{margin-top:48px;padding-top:18px;border-top:1px solid #23262f;f
 
 <script>
 (() => {
-  // commands show the address this page is served from (rot8.io, or your own dashboard)
-  if (/^https?:$/.test(location.protocol) && location.host !== 'rot8.io') {
+  // commands show the address this page is served from (rot8.ini8labs.tech, or your own dashboard)
+  if (/^https?:$/.test(location.protocol) && location.host !== 'rot8.ini8labs.tech') {
     document.querySelectorAll('[data-origin]').forEach(e => { e.textContent = location.origin; });
-    document.querySelectorAll('pre[data-cmd]').forEach(p => { p.dataset.cmd = p.dataset.cmd.split('https://rot8.io').join(location.origin); });
+    document.querySelectorAll('pre[data-cmd]').forEach(p => { p.dataset.cmd = p.dataset.cmd.split('https://rot8.ini8labs.tech').join(location.origin); });
   }
   document.querySelectorAll('[data-focus-check]').forEach(a => a.addEventListener('click', () => setTimeout(() => document.querySelector('#check input').focus({ preventScroll: true }), 450)));
   document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', () => {

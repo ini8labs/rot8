@@ -113,7 +113,7 @@ enum Cmd {
     },
     /// Connect this machine to a dashboard workspace: from then on every scan uploads its inventory
     Connect {
-        /// Dashboard address, e.g. https://rot8.io or http://localhost:8088
+        /// Dashboard address, e.g. https://rot8.ini8labs.tech or http://localhost:8088
         #[arg(long)]
         url: String,
         /// Workspace upload key (r8k_...)
@@ -124,7 +124,7 @@ enum Cmd {
     Disconnect,
     /// Connect this machine to your Rot8 dashboard: confirm a code in the browser, no key to copy
     Login {
-        /// Dashboard address (default: $ROT8_URL, else https://rot8.io)
+        /// Dashboard address (default: $ROT8_URL, else https://rot8.ini8labs.tech)
         #[arg(long)]
         url: Option<String>,
     },
@@ -310,9 +310,9 @@ fn disconnect_at(p: &Path) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// The dashboard `rot8 login` talks to: --url, else $ROT8_URL, else https://rot8.io (no trailing slash).
+/// The dashboard `rot8 login` talks to: --url, else $ROT8_URL, else https://rot8.ini8labs.tech (no trailing slash).
 fn login_base(flag: Option<String>, env: Option<String>) -> String {
-    flag.filter(|u| !u.is_empty()).or_else(|| env.filter(|u| !u.is_empty())).unwrap_or_else(|| "https://rot8.io".into()).trim_end_matches('/').to_string()
+    flag.filter(|u| !u.is_empty()).or_else(|| env.filter(|u| !u.is_empty())).unwrap_or_else(|| "https://rot8.ini8labs.tech".into()).trim_end_matches('/').to_string()
 }
 
 /// One answer of the dashboard while `rot8 login` waits for the browser.

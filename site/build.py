@@ -1,4 +1,4 @@
-"""Builds site/index.html (the rot8.io home page, served by `rot8 serve`) from site/home.html.
+"""Builds site/index.html (the rot8.ini8labs.tech home page, served by `rot8 serve`) from site/home.html.
 
     python3 -I site/build.py
 
