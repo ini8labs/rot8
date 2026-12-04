@@ -31,7 +31,11 @@ for tool in curl jq; do command -v "$tool" >/dev/null 2>&1 || fail "$tool is nee
 
 if [ -n "${E2E_OUT:-}" ]; then
   work=$E2E_OUT; keep=1
-  rm -rf "$work"; mkdir -p "$work"
+  # only ever empty a folder this script made (it leaves a marker), never one that holds other files
+  if [ -d "$work" ] && [ -n "$(ls -A "$work")" ] && [ ! -f "$work/.rot8-e2e" ]; then
+    fail "E2E_OUT=$work is not empty and was not made by this script; refusing to delete it"
+  fi
+  rm -rf "$work"; mkdir -p "$work"; : >"$work/.rot8-e2e"
   work=$(cd "$work" && pwd)
 else
   work=$(mktemp -d); keep=0
@@ -86,16 +90,25 @@ free_port() {
     awk 'BEGIN { srand(); print 20000 + int(rand() * 40000) }'
   fi
 }
-port=$(free_port)
-base="http://127.0.0.1:$port"
-ROT8_BASE_URL="$base" "$BIN" serve --port "$port" --data "$work/dashboard.db" >"$work/serve.log" 2>&1 &
-pid=$!
-tries=0
-until curl -fsS -o /dev/null "$base/" 2>/dev/null; do
-  kill -0 "$pid" 2>/dev/null || fail "rot8 serve exited"
-  tries=$((tries + 1))
-  [ "$tries" -le 30 ] || fail "rot8 serve did not answer on $base"
-  sleep 1
+# another process can take the free port before serve binds it: up to 3 attempts on new ports
+attempt=0
+while :; do
+  attempt=$((attempt + 1))
+  port=$(free_port)
+  base="http://127.0.0.1:$port"
+  ROT8_BASE_URL="$base" "$BIN" serve --port "$port" --data "$work/dashboard.db" >"$work/serve.log" 2>&1 &
+  pid=$!
+  tries=0
+  up=0
+  while [ "$tries" -le 30 ]; do
+    if curl -fsS -o /dev/null "$base/" 2>/dev/null; then up=1; break; fi
+    kill -0 "$pid" 2>/dev/null || break
+    tries=$((tries + 1))
+    sleep 1
+  done
+  [ "$up" -eq 1 ] && break
+  kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=""
+  [ "$attempt" -lt 3 ] || fail "rot8 serve did not answer after 3 attempts"
 done
 ok "rot8 serve answers on $base"
 

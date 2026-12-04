@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn short_lived_data_is_next() {
-        let l = decide(endpoint_findings(&[ep("TLS 1.3", "X25519", false, None)]), Some(1.0)).remove(0);
+        let l = decide_in(2026, endpoint_findings(&[ep("TLS 1.3", "X25519", false, None)]), Some(1.0)).remove(0);
         assert_eq!(l.priority, Prio::Next);
     }
 
