@@ -164,3 +164,59 @@ async fn dashboard_pages_need_a_session_and_the_key_api_needs_a_key() {
     let r = c.get(format!("{}/", srv.base)).send().await.unwrap();
     assert_eq!(r.status(), 200, "the website itself is public");
 }
+
+/// `rot8 login` end to end: the CLI starts a device login, a signed-in member approves the code in
+/// the browser (here: the same POST the /device page makes), the CLI saves the connection readable
+/// by this user only, and from then on a scan uploads without being asked.
+#[tokio::test]
+async fn login_approved_in_the_browser_connects_this_machine() {
+    use tokio::io::AsyncBufReadExt;
+    let sb = Sandbox::new();
+    let s = serve(&sb).await;
+    let seeded = seed(&s.db, "login@example.com", "Login test");
+
+    let mut child = sb.cmd(&["login", "--url", &s.base]).spawn().expect("rot8 login starts");
+    let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let code = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while let Some(line) = out.next_line().await.unwrap() {
+            if let Some((_, rest)) = line.split_once("Confirm this code in your browser:") {
+                return rest.replace("\x1b[1m", "").replace("\x1b[0m", "").trim().to_string();
+            }
+        }
+        panic!("rot8 login never showed a code")
+    }).await.expect("a code within 15 s");
+    assert!(!code.is_empty());
+
+    let form = format!("code={}&ws={}&decision=approve", code, seeded.view);
+    let r = reqwest::Client::new().post(format!("{}/device", s.base))
+        .header("cookie", &seeded.cookie).header("origin", &s.base)
+        .header("content-type", "application/x-www-form-urlencoded").body(form)
+        .send().await.unwrap();
+    assert!(r.status().is_success() || r.status().is_redirection(), "approval answered {}", r.status());
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait()).await.expect("login finishes after approval").unwrap();
+    let mut rest = String::new();
+    while let Ok(Some(l)) = out.next_line().await { rest.push_str(&l); rest.push('\n'); }
+    assert!(status.success(), "rot8 login failed:\n{rest}");
+    assert!(rest.contains("Connected to Login test"), "{rest}");
+
+    // the saved connection: this dashboard, a fresh agent key, readable by this user only
+    let cfg: Value = serde_json::from_str(&std::fs::read_to_string(sb.config_file()).unwrap()).unwrap();
+    let saved = cfg.to_string();
+    assert!(saved.contains(&s.base), "{saved}");
+    let key = cfg.as_object().unwrap().values().filter_map(|v| v.as_str()).find(|v| v.starts_with("r8k_")).expect("an agent key").to_string();
+    assert_ne!(key, seeded.legacy_key);
+    assert_ne!(key, seeded.agent_key);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(sb.config_file()).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let raw_in_db: i64 = open_db(&s.db).query_row("SELECT count(*) FROM keys WHERE key_hash = ?1", [key.as_str()], |r| r.get(0)).unwrap();
+    assert_eq!(raw_in_db, 0, "the dashboard keeps only the key's hash");
+
+    // a connected machine uploads every scan, without --upload
+    assert!(scans(&s.db, seeded.ws).is_empty());
+    sb.run(&["scan", "--repos", demo_repo().to_str().unwrap(), "--out", "out"]).await.ok();
+    assert_eq!(scans(&s.db, seeded.ws).len(), 1, "the scan reached the workspace the login chose");
+}

@@ -967,3 +967,183 @@ async fn device_page_escapes_the_agent_name_and_the_code() {
     assert!(page.body.contains("<h1>Enter the code from your terminal</h1>"));
     assert!(!page.body.to_lowercase().contains("<script>"), "an unknown code is never echoed raw");
 }
+
+// ------------------------------------------------------------------ Google and the email service, faked on loopback
+// The real sign-in code runs end to end; only Google's token and userinfo endpoints and the email
+// service are stand-ins on 127.0.0.1, injected through Config. Nothing leaves this machine.
+
+#[derive(Clone, Default)]
+struct FakeState {
+    /// (endpoint, Authorization header, body) of every call, in order
+    calls: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    /// what the userinfo endpoint answers
+    info: Arc<std::sync::Mutex<serde_json::Value>>,
+}
+
+struct Fake {
+    base: String,
+    st: FakeState,
+}
+
+async fn fake() -> Fake {
+    use axum::extract::State as S;
+    use axum::routing::{get, post};
+    let st = FakeState::default();
+    let auth = |h: &axum::http::HeaderMap| h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let app = axum::Router::new()
+        .route("/token", post(move |S(s): S<FakeState>, h: axum::http::HeaderMap, body: String| async move {
+            s.calls.lock().unwrap().push(("token".into(), auth(&h), body));
+            axum::Json(serde_json::json!({"access_token": "fake-access", "token_type": "Bearer"}))
+        }))
+        .route("/userinfo", get(move |S(s): S<FakeState>, h: axum::http::HeaderMap| async move {
+            s.calls.lock().unwrap().push(("userinfo".into(), auth(&h), String::new()));
+            axum::Json(s.info.lock().unwrap().clone())
+        }))
+        .route("/emails", post(move |S(s): S<FakeState>, h: axum::http::HeaderMap, body: String| async move {
+            s.calls.lock().unwrap().push(("emails".into(), auth(&h), body));
+            axum::Json(serde_json::json!({"id": "fake-email"}))
+        }))
+        .with_state(st.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    Fake { base, st }
+}
+
+impl Fake {
+    fn calls(&self) -> Vec<(String, String, String)> { self.st.calls.lock().unwrap().clone() }
+    fn answer(&self, info: serde_json::Value) { *self.st.info.lock().unwrap() = info; }
+}
+
+fn google_config(f: &Fake) -> Config {
+    let mut c = crate::testkit::test_config();
+    c.google = Some(("test-client".into(), "test-secret".into()));
+    c.google_token_url = format!("{}/token", f.base);
+    c.google_userinfo_url = format!("{}/userinfo", f.base);
+    c
+}
+
+fn mail_config(f: &Fake) -> Config {
+    let mut c = crate::testkit::test_config();
+    c.mail = Some(Mail { key: "test-mail-key".into(), from: "Rot8 <signin@example.com>".into() });
+    c.resend_url = format!("{}/emails", f.base);
+    c
+}
+
+/// The `name=value` of the OAuth state cookie that /auth/google sets.
+fn oauth_cookie_of(r: &Resp) -> String {
+    cookies(r).into_iter().find(|c| c.starts_with("rot8_oauth=")).expect("an OAuth state cookie").split(';').next().unwrap().to_string()
+}
+
+/// Starts Google sign-in, then returns from Google with `code` and the state it was sent: the callback's response.
+async fn google_round_trip(t: &TestApp, next: &str, code: &str) -> Resp {
+    let start = t.get(&format!("/auth/google?next={}", urlenc(next)), None).await;
+    let loc = start.location();
+    assert!(loc.starts_with("https://accounts.google.com/"), "sent to Google's consent page, not {loc}");
+    let state = reqwest::Url::parse(&loc).unwrap().query_pairs().find(|(k, _)| k == "state").expect("a state").1.to_string();
+    t.get(&format!("/auth/google/callback?code={code}&state={state}"), Some(&oauth_cookie_of(&start))).await
+}
+
+#[tokio::test]
+async fn google_sign_in_with_a_verified_email_creates_the_user_and_a_hashed_session() {
+    let f = fake().await;
+    f.answer(serde_json::json!({"sub": "g-123", "email": "Ada@Example.com", "email_verified": true, "name": "Ada"}));
+    let t = TestApp::with_config(google_config(&f));
+    let r = google_round_trip(&t, "/app", "code-1").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location(), "/app");
+    let cookie = request_cookie(&r);
+    assert!(signed_in_with(&t, &cookie).await);
+    let (email, sub, name): (String, String, String) = t.db().lock().unwrap()
+        .query_row("SELECT email, google_sub, name FROM users", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((email.as_str(), sub.as_str(), name.as_str()), ("ada@example.com", "g-123", "Ada"));
+
+    let calls = f.calls();
+    assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["token", "userinfo"], "one token exchange, then userinfo");
+    let token_body = &calls[0].2;
+    for part in ["code=code-1", "client_id=test-client", "client_secret=test-secret", "grant_type=authorization_code",
+        "redirect_uri=http%3A%2F%2Flocalhost%3A8088%2Fauth%2Fgoogle%2Fcallback"] {
+        assert!(token_body.split('&').any(|kv| kv == part), "{part} in {token_body}");
+    }
+    assert_eq!(calls[1].1, "Bearer fake-access", "userinfo is read with the access token Google returned");
+    assert!(!t.db_contains(cookie.trim_start_matches("rot8_session=")), "the session is stored only as its hash");
+}
+
+#[tokio::test]
+async fn google_sign_in_without_a_verified_email_is_refused() {
+    for info in [
+        serde_json::json!({"sub": "g-1", "email": "x@example.com", "email_verified": false}),
+        serde_json::json!({"sub": "g-1", "email": "x@example.com"}),
+        serde_json::json!({"sub": "g-1", "email": "x@example.com", "email_verified": "true"}),
+        serde_json::json!({"sub": "g-1", "email": "", "email_verified": true}),
+        serde_json::json!({}),
+    ] {
+        let f = fake().await;
+        f.answer(info.clone());
+        let t = TestApp::with_config(google_config(&f));
+        let r = google_round_trip(&t, "/app", "c").await;
+        assert!(r.location().starts_with("/signin?error="), "{info}: went to {}", r.location());
+        assert!(cookies(&r).iter().all(|c| !c.starts_with("rot8_session=")), "{info}: no session");
+        assert_eq!(t.count("SELECT count(*) FROM users"), 0, "{info}: no user");
+    }
+}
+
+#[tokio::test]
+async fn google_callback_with_a_missing_or_forged_state_never_calls_google() {
+    let f = fake().await;
+    f.answer(serde_json::json!({"sub": "g-1", "email": "x@example.com", "email_verified": true}));
+    let t = TestApp::with_config(google_config(&f));
+    let oauth = oauth_cookie_of(&t.get("/auth/google", None).await);
+    for q in ["code=c&state=forged", "code=c", "state=forged", ""] {
+        let r = t.get(&format!("/auth/google/callback?{q}"), Some(&oauth)).await;
+        assert!(r.location().starts_with("/signin?error="), "{q:?} went to {}", r.location());
+    }
+    let r = t.get("/auth/google/callback?code=c&state=anything", None).await;
+    assert!(r.location().starts_with("/signin?error="), "no state cookie at all");
+    assert!(f.calls().is_empty(), "Google is never asked for a token without a matching state");
+    assert_eq!(t.count("SELECT count(*) FROM users"), 0);
+}
+
+#[tokio::test]
+async fn google_sign_in_links_to_the_existing_email_account_and_keeps_next() {
+    let f = fake().await;
+    f.answer(serde_json::json!({"sub": "g-77", "email": "lin@example.com", "email_verified": true, "name": "Lin"}));
+    let t = TestApp::with_config(google_config(&f));
+    let (uid, _) = t.user("lin@example.com");
+    let r = google_round_trip(&t, "/app/w/abc/locks", "c").await;
+    assert_eq!(r.location(), "/app/w/abc/locks");
+    assert!(signed_in_with(&t, &request_cookie(&r)).await);
+    assert_eq!(t.count("SELECT count(*) FROM users"), 1, "the same account, not a second one");
+    let sub: String = t.db().lock().unwrap().query_row("SELECT google_sub FROM users WHERE id = ?1", params![uid], |r| r.get(0)).unwrap();
+    assert_eq!(sub, "g-77");
+}
+
+#[tokio::test]
+async fn email_sign_in_sends_the_link_through_the_mail_service_and_stores_only_hashes() {
+    let f = fake().await;
+    let t = TestApp::with_config(mail_config(&f));
+    let r = ask_link(&t, "Grace@Example.com", Some("/app/w/xyz")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Check your email"));
+    assert!(!r.body.contains("/auth/email/verify?token="), "once emailed, the link is not shown on the page");
+
+    let calls = f.calls();
+    assert_eq!(calls.len(), 1);
+    let (endpoint, auth, body) = calls[0].clone();
+    assert_eq!((endpoint.as_str(), auth.as_str()), ("emails", "Bearer test-mail-key"));
+    let mail: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(mail["to"], serde_json::json!(["grace@example.com"]));
+    assert_eq!(mail["from"], "Rot8 <signin@example.com>");
+    let text = mail["text"].as_str().unwrap();
+    let tok = link_token(text);
+    assert_eq!(tok.len(), 64);
+    assert!(text.contains(&format!("{BASE}/auth/email/verify?token={tok}")));
+    assert!(mail["html"].as_str().unwrap().contains(&tok), "the HTML part carries the same link");
+    assert!(!t.db_contains(&tok), "the link token is stored only as its hash");
+
+    let v = t.get(&format!("/auth/email/verify?token={tok}"), None).await;
+    assert_eq!(v.location(), "/app/w/xyz");
+    let cookie = request_cookie(&v);
+    assert!(signed_in_with(&t, &cookie).await);
+    assert!(!t.db_contains(cookie.trim_start_matches("rot8_session=")), "the session is stored only as its hash");
+}
